@@ -1,0 +1,9 @@
+faster-whisper
+sounddevice
+numpy
+keyboard
+pyperclip
+pyautogui
+pystray
+pillow
+PySide6
