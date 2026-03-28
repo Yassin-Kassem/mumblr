@@ -13,7 +13,8 @@ import sys
 def _get_config_dir() -> str:
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
+    # Go up one level: mumblr/ package → project root
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 CONFIG_PATH = os.path.join(_get_config_dir(), "config.json")
@@ -27,8 +28,10 @@ DEFAULTS = {
     "vad_filter": True,
     "beam_size": 3,
     "auto_paste": True,
-    "overlay_position": "bottom-right",
+    "overlay_position": "bottom-center",
     "overlay_opacity": 0.9,
+    "model_hotkey": "",
+    "enable_hotkey": "",
 }
 
 
@@ -49,6 +52,16 @@ def load_config() -> dict:
         print(f"[config] Could not read config.json ({exc}), using defaults.")
         _write_defaults()
         return dict(DEFAULTS)
+
+
+def save_config(config: dict) -> None:
+    """Write the given config dict to config.json."""
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+        print(f"[config] Saved config to {CONFIG_PATH}")
+    except OSError as exc:
+        print(f"[config] Could not write config.json: {exc}")
 
 
 def _write_defaults() -> None:

@@ -22,17 +22,22 @@ USAGE
 
 CONFIGURATION
 -------------
-Edit config.json (in the same folder as Mumblr.exe) to change settings:
+Right-click the tray icon and select "Settings..." to open the settings GUI.
+All settings are live — no restart needed.
+
+Or edit config.json (in the same folder as Mumblr.exe) directly:
   hotkey          - key to hold for recording (default: "right ctrl")
-  model_size      - whisper model (default: "large-v3-turbo")
+  model_size      - whisper model (default: "medium")
   language        - language code (default: "en")
   device          - "cuda" for GPU, "cpu" for CPU-only
   compute_type    - "float16" (GPU) or "int8" (CPU)
   vad_filter      - true/false, filters silence (default: true)
   beam_size       - 1=fastest, 5=most accurate (default: 3)
   auto_paste      - automatically paste transcription (default: true)
-  overlay_position - "bottom-right", "bottom-left", "top-right", "top-left"
+  overlay_position - "bottom-center", "bottom-right", "bottom-left", etc.
   overlay_opacity  - 0.0 to 1.0 (default: 0.9)
+  model_hotkey    - hotkey to load/unload model (free VRAM)
+  enable_hotkey   - hotkey to pause/resume Mumblr
 
 REQUIREMENTS
 ------------

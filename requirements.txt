@@ -7,3 +7,8 @@ pyautogui
 pystray
 pillow
 PySide6
+
+# GPU support (98 MB) -- only cublas64_12.dll is used at runtime.
+# nvidia-cudnn-cu12 is NOT needed (ctranslate2 bundles its own).
+# Run `python scripts/strip_venv.py` after install to remove ~2 GB of unused files.
+nvidia-cublas-cu12

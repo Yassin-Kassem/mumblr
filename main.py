@@ -13,7 +13,7 @@ Boot sequence
 
 Threading model
 ---------------
-  Main thread      : QApplication / overlay (Qt mandates this)
+  Main thread      : QApplication / overlay / settings dialog (Qt mandates this)
   TrayThread       : pystray daemon
   HotkeyThread     : keyboard library (internal daemon)
   ModelLoadThread  : one-shot thread on startup
@@ -26,6 +26,7 @@ Loading state is communicated via the tray icon (amber while loading, green when
 import ctypes
 import ctypes.wintypes
 import os
+import signal
 import sys
 import threading
 import time
@@ -41,13 +42,15 @@ if sys.stdout is None or not hasattr(sys.stdout, 'write'):
 import keyboard
 import pyautogui
 import pyperclip
+from PySide6.QtCore import QObject, Signal, QTimer
 from PySide6.QtWidgets import QApplication
 
-from config_loader import load_config
-from overlay import OverlayWindow
-from recorder import Recorder
-from transcriber import Transcriber
-from tray import TrayIcon
+from mumblr.config_loader import load_config, save_config
+from mumblr.overlay import OverlayWindow, NotifOverlay
+from mumblr.recorder import Recorder
+from mumblr.settings import SettingsDialog
+from mumblr.transcriber import Transcriber
+from mumblr.tray import TrayIcon
 
 # Win32 helpers for focus preservation
 _user32   = ctypes.windll.user32
@@ -103,27 +106,52 @@ def _force_foreground(hwnd: int) -> bool:
             _user32.AttachThreadInput(cur_tid, tgt_tid, False)
 
 
+# ── Helper for cross-thread Qt signals ────────────────────────────────────
+
+class _AppSignals(QObject):
+    show_settings = Signal()
+
+
 # ── Globals shared across threads ─────────────────────────────────────────
 _app: QApplication | None = None
+_signals: _AppSignals | None = None
 _overlay: OverlayWindow | None = None
 _recorder: Recorder | None = None
 _transcriber: Transcriber | None = None
 _tray: TrayIcon | None = None
 _config: dict = {}
+_settings_dialog: SettingsDialog | None = None
+_notif_overlay: NotifOverlay | None = None
 
 _is_recording = False
 _record_lock = threading.Lock()
 _focused_hwnd: int = 0   # HWND of the window focused when recording started
+_mumblr_enabled: bool = True
 
-# The exact key name the keyboard library will report — resolved at start-up.
+# Key names the keyboard library reports — resolved at start-up.
 _HOTKEY_NAME: str = "right ctrl"
+_MODEL_HOTKEY: str = ""
+_ENABLE_HOTKEY: str = ""
 
 
 # ── Hotkey callbacks ───────────────────────────────────────────────────────
 
 def _on_hotkey_press(event: keyboard.KeyboardEvent) -> None:
-    """Called on any key press — filter to our exact hotkey."""
-    if event.name != _HOTKEY_NAME:
+    """Called on any key press — filter to our hotkeys."""
+    name = event.name
+
+    # Additional hotkeys (always active, even when paused)
+    if _MODEL_HOTKEY and name == _MODEL_HOTKEY:
+        _on_toggle_model()
+        return
+    if _ENABLE_HOTKEY and name == _ENABLE_HOTKEY:
+        _toggle_enabled()
+        return
+
+    # Main recording hotkey
+    if name != _HOTKEY_NAME:
+        return
+    if not _mumblr_enabled:
         return
 
     global _is_recording, _focused_hwnd
@@ -244,6 +272,18 @@ def _transcribe_and_paste(audio_np) -> None:
         print(f"[paste] Error: {exc}")
 
 
+# ── Enable / disable toggle ──────────────────────────────────────────────
+
+def _toggle_enabled() -> None:
+    """Toggle Mumblr on/off without quitting."""
+    global _mumblr_enabled
+    _mumblr_enabled = not _mumblr_enabled
+    label = "Enabled" if _mumblr_enabled else "Paused"
+    print(f"[main] Mumblr {label.lower()}")
+    if _ENABLE_HOTKEY:
+        _notif_overlay.show_hotkey(label, _ENABLE_HOTKEY)
+
+
 # ── Volume polling ─────────────────────────────────────────────────────────
 
 def _start_volume_poll() -> None:
@@ -266,10 +306,14 @@ def _start_volume_poll() -> None:
 # ── Tray callbacks ─────────────────────────────────────────────────────────
 
 def _on_toggle_model() -> None:
-    """Toggle model loaded/unloaded from tray menu."""
+    """Toggle model loaded/unloaded from tray menu or hotkey."""
     if _transcriber.is_loaded or _transcriber.is_loading:
+        if _MODEL_HOTKEY:
+            _notif_overlay.show_hotkey("Model Off", _MODEL_HOTKEY)
         threading.Thread(target=_do_unload_model, daemon=True).start()
     else:
+        if _MODEL_HOTKEY:
+            _notif_overlay.show_hotkey("Model On", _MODEL_HOTKEY)
         threading.Thread(target=_do_load_model, daemon=True).start()
 
 
@@ -296,10 +340,105 @@ def _on_quit() -> None:
         _app.quit()
 
 
+# ── Settings ──────────────────────────────────────────────────────────────
+
+def _on_settings_clicked() -> None:
+    """Called from tray thread — emits signal to open settings on Qt thread."""
+    _signals.show_settings.emit()
+
+
+def _show_settings() -> None:
+    """Open the settings dialog (runs on Qt main thread)."""
+    global _settings_dialog
+
+    if _settings_dialog is not None and _settings_dialog.isVisible():
+        _settings_dialog.raise_()
+        _settings_dialog.activateWindow()
+        return
+
+    _settings_dialog = SettingsDialog(_config)
+    _settings_dialog.config_saved.connect(_apply_config)
+    _settings_dialog.show()
+
+
+def _apply_config(new_cfg: dict) -> None:
+    """Apply a new config dict — called when the user clicks Save."""
+    global _config, _HOTKEY_NAME, _MODEL_HOTKEY, _ENABLE_HOTKEY
+
+    old = dict(_config)
+    _config.update(new_cfg)
+    save_config(new_cfg)
+    print("[settings] Config saved and applied.")
+
+    # ── Hotkey ────────────────────────────────────────────────────────────
+    new_hk = new_cfg.get("hotkey", "right ctrl").lower().strip()
+    if new_hk != _HOTKEY_NAME:
+        _HOTKEY_NAME = new_hk
+        print(f"[settings] Hotkey changed to '{_HOTKEY_NAME}'")
+
+    # ── Additional hotkeys ────────────────────────────────────────────────
+    _MODEL_HOTKEY = new_cfg.get("model_hotkey", "").lower().strip()
+    _ENABLE_HOTKEY = new_cfg.get("enable_hotkey", "").lower().strip()
+
+    # ── Hotkey notifications ───────────────────────────────────────────────
+    # Collect the first changed, non-empty hotkey in priority order.
+    # Deferred via singleShot(0) so the settings window finishes closing
+    # before the pill tries to paint — avoids z-order and repaint races.
+    _notif_target: tuple[str, str] | None = None
+    for cfg_key, label in [
+        ("hotkey",        "Record"),
+        ("model_hotkey",  "Toggle Model"),
+        ("enable_hotkey", "Enable / Disable"),
+    ]:
+        new_val = new_cfg.get(cfg_key, "").lower().strip()
+        old_val = old.get(cfg_key, "").lower().strip()
+        if new_val and new_val != old_val:
+            _notif_target = (label, new_val)
+            break
+
+    if _notif_target is not None:
+        _label, _key = _notif_target
+        QTimer.singleShot(0, lambda: _notif_overlay.show_hotkey(_label, _key))
+
+    # ── Overlay ───────────────────────────────────────────────────────────
+    new_pos = new_cfg.get("overlay_position", "bottom-center")
+    if new_pos != old.get("overlay_position"):
+        _overlay.set_position(new_pos)
+        _notif_overlay.set_position(new_pos)
+
+    # ── Transcriber live settings ─────────────────────────────────────────
+    _transcriber.language = new_cfg.get("language", "en")
+    _transcriber.vad_filter = new_cfg.get("vad_filter", True)
+    _transcriber.beam_size = new_cfg.get("beam_size", 3)
+
+    # ── Recorder device ───────────────────────────────────────────────────
+    new_dev = new_cfg.get("device_index", None)
+    if new_dev != old.get("device_index"):
+        _recorder._device_index = new_dev
+        print(f"[settings] Audio device changed to {new_dev}")
+
+    # ── Model reload needed? ──────────────────────────────────────────────
+    model_keys = ("model_size", "device", "compute_type")
+    if any(old.get(k) != new_cfg.get(k) for k in model_keys):
+        print("[settings] Model settings changed — reloading model…")
+
+        def _reload():
+            _tray.update_model_loading()
+            _transcriber.unload()
+            _transcriber.model_size = new_cfg["model_size"]
+            _transcriber._requested_device = new_cfg["device"]
+            _transcriber._requested_compute = new_cfg["compute_type"]
+            _transcriber.load()
+            _tray.update_model_state(_transcriber.is_loaded)
+
+        threading.Thread(target=_reload, daemon=True, name="ModelReload").start()
+
+
 # ── Bootstrap ─────────────────────────────────────────────────────────────
 
 def main() -> None:
-    global _app, _overlay, _recorder, _transcriber, _tray, _config, _HOTKEY_NAME
+    global _app, _signals, _overlay, _notif_overlay, _recorder, _transcriber, _tray, _config
+    global _HOTKEY_NAME, _MODEL_HOTKEY, _ENABLE_HOTKEY
 
     # 1. Config
     _config = load_config()
@@ -308,25 +447,38 @@ def main() -> None:
     _app = QApplication(sys.argv)
     _app.setQuitOnLastWindowClosed(False)
 
-    # 3. Overlay
-    _overlay = OverlayWindow()
+    # 3. Cross-thread signal helper
+    _signals = _AppSignals()
+    _signals.show_settings.connect(_show_settings)
 
-    # 4. Recorder (pass device_index from config if set)
+    # 4. Overlay
+    _overlay = OverlayWindow()
+    _overlay.set_position(_config.get("overlay_position", "bottom-center"))
+
+    _notif_overlay = NotifOverlay()
+    _notif_overlay.set_position(_config.get("overlay_position", "bottom-center"))
+
+    # 5. Recorder (pass device_index from config if set)
     device_idx = _config.get("device_index", None)
     _recorder = Recorder(device_index=device_idx)
 
-    # 5. Transcriber
+    # 6. Transcriber
     _transcriber = Transcriber(_config)
 
-    # 6. Resolve the canonical key name from config so our filter matches
-    #    what the keyboard library actually reports on this OS.
+    # 7. Resolve hotkey names from config
     _HOTKEY_NAME = _config.get("hotkey", "right ctrl").lower().strip()
+    _MODEL_HOTKEY = _config.get("model_hotkey", "").lower().strip()
+    _ENABLE_HOTKEY = _config.get("enable_hotkey", "").lower().strip()
 
-    # 7. Tray — starts in amber "loading" state; turns green when model is ready
-    _tray = TrayIcon(on_toggle_model=_on_toggle_model, on_quit=_on_quit)
+    # 8. Tray — starts in amber "loading" state; turns green when model is ready
+    _tray = TrayIcon(
+        on_toggle_model=_on_toggle_model,
+        on_quit=_on_quit,
+        on_settings=_on_settings_clicked,
+    )
     _tray.start()
 
-    # 8. Load model in background — tray icon shows amber while in progress
+    # 9. Load model in background — tray icon shows amber while in progress
     def _initial_load():
         _transcriber.load()
         _tray.update_model_state(_transcriber.is_loaded)
@@ -352,7 +504,17 @@ def main() -> None:
     # 11. Volume poll timer
     _start_volume_poll()
 
-    print(f"[main] Mumblr running. Hold '{_HOTKEY_NAME}' to record.")
+    # 12. Allow Ctrl+C in terminal to quit cleanly.
+    #     QApplication.exec() blocks the Python GIL on Windows, so SIGINT is
+    #     never delivered unless we force periodic Python wake-ups via a no-op
+    #     timer.  The handler then schedules _on_quit on the Qt thread.
+    signal.signal(signal.SIGINT, lambda *_: QTimer.singleShot(0, _on_quit))
+    _sigint_wake = QTimer()
+    _sigint_wake.setInterval(200)           # wake Python every 200 ms
+    _sigint_wake.timeout.connect(lambda: None)
+    _sigint_wake.start()
+
+    print(f"[main] Mumblr running. Hold '{_HOTKEY_NAME}' to record.  Ctrl+C to quit.")
     sys.exit(_app.exec())
 
 

@@ -71,9 +71,11 @@ class TrayIcon:
         self,
         on_toggle_model: "callable",
         on_quit: "callable",
+        on_settings: "callable | None" = None,
     ) -> None:
         self._on_toggle_model = on_toggle_model
         self._on_quit = on_quit
+        self._on_settings = on_settings
 
         # "loaded" | "loading" | "unloaded"
         self._model_state: str = "loading"
@@ -161,11 +163,18 @@ class TrayIcon:
             f"  Last: {self._last_text}" if self._last_text else "  Last: —"
         )
 
+        settings_item = MenuItem(
+            "  Settings…",
+            self._handle_settings,
+            enabled=self._on_settings is not None,
+        )
+
         return Menu(
             status_item,
             model_item,
             MenuItem(last_label, None, enabled=False),
             Menu.SEPARATOR,
+            settings_item,
             MenuItem("  Quit", self._handle_quit),
         )
 
@@ -182,6 +191,10 @@ class TrayIcon:
 
     def _handle_toggle_model(self, icon, item) -> None:  # noqa: ANN001
         self._on_toggle_model()
+
+    def _handle_settings(self, icon, item) -> None:  # noqa: ANN001
+        if self._on_settings is not None:
+            self._on_settings()
 
     def _handle_quit(self, icon, item) -> None:  # noqa: ANN001
         self._on_quit()

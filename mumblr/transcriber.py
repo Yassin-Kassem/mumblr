@@ -6,8 +6,40 @@ operations. The model is kept permanently in VRAM for sub-second latency.
 CPU fallback is automatic when CUDA is unavailable.
 """
 
+import os
+import sys
 import threading
 import numpy as np
+
+# ── CUDA DLL bootstrap ───────────────────────────────────────────────────
+# The pip nvidia-* packages install cuBLAS / cuDNN DLLs inside
+# site-packages/nvidia/<lib>/bin/, which is NOT on the default Windows DLL
+# search path.  We register those directories so ctranslate2 can find them.
+def _register_nvidia_dll_dirs() -> None:
+    """Add nvidia pip-package bin/ dirs to the DLL search path (Windows)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import importlib.metadata
+        nvidia_packages = [
+            d.metadata["Name"]
+            for d in importlib.metadata.distributions()
+            if (d.metadata["Name"] or "").startswith("nvidia-")
+        ]
+    except Exception:
+        return
+
+    import site
+    for sp in site.getsitepackages():
+        for pkg_name in nvidia_packages:
+            # nvidia-cublas-cu12 → nvidia/cublas
+            short = pkg_name.replace("nvidia-", "").rsplit("-", 1)[0]
+            bin_dir = os.path.join(sp, "nvidia", short, "bin")
+            if os.path.isdir(bin_dir):
+                os.add_dll_directory(bin_dir)
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+
+_register_nvidia_dll_dirs()
 
 SAMPLE_RATE = 16000
 
@@ -34,7 +66,7 @@ class Transcriber:
         self.vad_filter: bool = config.get("vad_filter", True)
         self.beam_size: int = config.get("beam_size", 3)
 
-        # Store requested device/compute — resolved in load() after torch is imported
+        # Store requested device/compute — resolved in load() via ctranslate2
         self._requested_device: str = config.get("device", "cuda")
         self._requested_compute: str = config.get("compute_type", "float16")
         self.device: str = self._requested_device
@@ -63,13 +95,14 @@ class Transcriber:
         if on_status:
             on_status("Importing libraries…")
 
-        # Lazy imports — torch takes 2-4s; defer until model load so the
-        # overlay appears immediately on startup.
-        import torch
+        # Lazy imports — defer until model load so the overlay appears
+        # immediately on startup.
+        import ctranslate2
         from faster_whisper import WhisperModel
 
-        # Resolve device/compute with CUDA fallback now that torch is available
-        if self._requested_device == "cuda" and not torch.cuda.is_available():
+        # Resolve device/compute using ctranslate2's own CUDA detection
+        # (no torch dependency needed).
+        if self._requested_device == "cuda" and ctranslate2.get_cuda_device_count() == 0:
             print("[Transcriber] CUDA unavailable — falling back to CPU/int8")
             self.device = "cpu"
             self.compute_type = "int8"
@@ -107,9 +140,12 @@ class Transcriber:
             del self._model
             self._model = None
             self.is_loaded = False
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except ImportError:
+                pass
             print("[Transcriber] Model unloaded and VRAM freed.")
 
     def transcribe(self, audio_np: np.ndarray) -> str:
