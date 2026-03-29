@@ -1,461 +1,390 @@
 """
 overlay.py
 ----------
-PySide6 frameless, always-on-top, transparent pill-shaped overlay window.
+Transparent frameless overlay windows built on tkinter/Canvas.
+No PySide6 dependency — tkinter ships with Python, zero added MB.
 
-States
-------
-  RECORDING    – animated vertical bars reacting to live mic volume
-  TRANSCRIBING – breathing border pulse (width + alpha fade in/out)
-  DONE         – shows transcribed text briefly then fades out and hides
+All public methods are called on the Tk main thread via main.py's
+_schedule_ui() queue.  Do NOT call them directly from other threads.
 
-The overlay is completely hidden (hide()) when idle and never steals focus.
-All public methods are safe to call from any thread via queued Qt signals.
+Two classes
+-----------
+OverlayWindow  — Recording state pill: volume bars, transcribing pulse,
+                 result text with fade-out.
+NotifOverlay   — Toast pill for hotkey / action confirmations.
 """
 
 import math
-from PySide6.QtCore import (
-    QTimer, Qt, Signal, Slot, QPropertyAnimation, QEasingCurve, QRect,
-)
-from PySide6.QtGui import (
-    QColor, QFont, QPainter, QPen, QBrush, QLinearGradient, QFontMetrics,
-)
-from PySide6.QtWidgets import QWidget, QApplication
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+
+# ── Chromakey colour (background that becomes transparent on Windows) ────────
+_CHROMA = "#010101"
+
+# ── Colour palette ────────────────────────────────────────────────────────────
+_PILL_BG = "#14151E"    # pill fill
+_PILL_RIM = "#252840"   # pill border — idle / done
+_ACCENT  = "#2563EB"    # primary blue
+_TEXT_HI = "#E8EDF5"    # primary text
+_BAR_CLR = "#3B6EF0"    # volume bar
+
+# ── Geometry ─────────────────────────────────────────────────────────────────
+_W, _H  = 96, 44        # pill size
+_R      = 22            # corner radius (= H/2 → full stadium shape)
+_EDGE   = 52            # screen-edge margin (px)
+_BARS   = 10            # number of volume bars
+_BW     = 3             # bar width (px)
+_BG_GAP = 2             # bar gap (px)
+_BH_MAX = 22            # max bar height (px)
+_BH_MIN = 4             # min bar height (px)
 
 
-# ── Constants ──────────────────────────────────────────────────────────────
-# Pill width sized to exactly contain the bars: 10*3 + 9*4 = 66px bars + 15px padding each side
-BAR_COUNT        = 10
-_BAR_W           = 3
-_BAR_GAP         = 4
-_BAR_TOTAL_W     = BAR_COUNT * _BAR_W + (BAR_COUNT - 1) * _BAR_GAP   # 66 px
-_BAR_PAD_X       = 15                                                  # each side
-WIN_W            = _BAR_TOTAL_W + 2 * _BAR_PAD_X                      # 96 px
-WIN_H            = 44
-MARGIN           = 52
-RADIUS           = WIN_H // 2
-
-# Glossy white-glass palette
-GLASS_BG     = QColor(255, 255, 255, 175)   # white, ~69 % opaque
-GLASS_BORDER = QColor(180, 195, 215, 150)   # soft grey-blue rim
-GLASS_SHEEN  = QColor(255, 255, 255, 100)   # bright gloss highlight at top
-
-# Blue accent for bars / border pulse
-ACCENT      = QColor(0x25, 0x63, 0xEB)   # #2563EB royal blue
-ACCENT_DIM  = QColor(0x25, 0x63, 0xEB, 80)
-TEXT_COLOR  = QColor(230, 230, 230)
-LABEL_COLOR = QColor(100, 130, 180)
-
-DONE_LINGER_MS   = 500    # brief pause before fade — no text shown
-FADE_DURATION_MS = 350
+def _pill_pts(w: int, h: int, r: int) -> list:
+    """Return a flat point list for a smooth rounded-rectangle polygon."""
+    pts: list = []
+    for cx, cy, a0, a1 in [
+        (r,   r,   180, 270),
+        (w-r, r,   270, 360),
+        (w-r, h-r,   0,  90),
+        (r,   h-r,  90, 180),
+    ]:
+        for deg in range(a0, a1, 6):
+            rad = math.radians(deg)
+            pts += [cx + r * math.cos(rad), cy + r * math.sin(rad)]
+    return pts
 
 
-class OverlayWindow(QWidget):
-    """Borderless transparent pill overlay."""
+def _has_font(name: str) -> bool:
+    try:
+        return name in tkfont.families()
+    except Exception:
+        return False
 
-    sig_set_state    = Signal(str)
-    sig_set_volume   = Signal(float)
-    sig_set_text     = Signal(str)
-    sig_set_position = Signal(str)
 
-    def __init__(self) -> None:
-        super().__init__(
-            None,
-            Qt.WindowStaysOnTopHint
-            | Qt.FramelessWindowHint
-            | Qt.Tool
-            | Qt.WindowDoesNotAcceptFocus,
+class OverlayWindow:
+    """
+    Transparent frameless recording overlay.
+
+    States
+    ------
+    IDLE         — hidden
+    RECORDING    — animated volume bars, blue rim
+    TRANSCRIBING — pulsing dot + shifting border
+    DONE         — result text, fades out after ~1.6 s
+    """
+
+    def __init__(self, root: tk.Tk) -> None:
+        self._root    = root
+        self._state   = "IDLE"
+        self._volume  = 0.0
+        self._text    = ""
+        self._pos     = "bottom-center"
+        self._opacity = 0.9
+        self._anim_id = None
+        self._auto_id = None
+
+        # ── Window ───────────────────────────────────────────────────────
+        w = tk.Toplevel(root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.attributes("-topmost",          True)
+        w.attributes("-transparentcolor", _CHROMA)
+        w.attributes("-toolwindow",       True)
+        w.config(bg=_CHROMA)
+        w.resizable(False, False)
+        self._win = w
+
+        # ── Canvas ───────────────────────────────────────────────────────
+        c = tk.Canvas(w, width=_W, height=_H,
+                      bg=_CHROMA, highlightthickness=0, bd=0)
+        c.pack()
+        self._c = c
+
+        # Pill background
+        self._pill = c.create_polygon(
+            *_pill_pts(_W, _H, _R),
+            fill=_PILL_BG, outline=_PILL_RIM, width=1, smooth=True,
         )
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setFixedSize(WIN_W, WIN_H)
 
-        self._state  = "IDLE"
-        self._volume : float = 0.0
-        self._text   : str   = ""
-        self._pulse_angle : float = 0.0
-        self._position_key : str  = "bottom-center"
-        self._bar_phases: list[float] = [
-            i * (2 * math.pi / BAR_COUNT) for i in range(BAR_COUNT)
-        ]
+        # Volume bars
+        total_bw = _BARS * _BW + (_BARS - 1) * _BG_GAP
+        ox = (_W - total_bw) // 2
+        self._bars: list = []
+        for i in range(_BARS):
+            x  = ox + i * (_BW + _BG_GAP)
+            cy = _H // 2
+            self._bars.append(
+                c.create_rectangle(
+                    x, cy - _BH_MIN // 2,
+                    x + _BW, cy + _BH_MIN // 2,
+                    fill=_BAR_CLR, outline="", state="hidden",
+                )
+            )
 
-        # ~30 fps repaint
-        self._paint_timer = QTimer(self)
-        self._paint_timer.setInterval(33)
-        self._paint_timer.timeout.connect(self._tick)
+        # Transcribing dot
+        r = 5
+        cx_dot, cy_dot = _W // 2, _H // 2
+        self._dot = c.create_oval(
+            cx_dot - r, cy_dot - r, cx_dot + r, cy_dot + r,
+            fill=_ACCENT, outline="", state="hidden",
+        )
 
-        # DONE linger then fade
-        self._done_timer = QTimer(self)
-        self._done_timer.setSingleShot(True)
-        self._done_timer.timeout.connect(self._start_fade_out)
+        # Result text
+        self._txt = c.create_text(
+            _W // 2, _H // 2,
+            text="", fill=_TEXT_HI,
+            font=("Segoe UI", 8),
+            state="hidden", width=_W - 14,
+        )
 
-        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fade_anim.setDuration(FADE_DURATION_MS)
-        self._fade_anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._fade_anim.finished.connect(self._on_fade_finished)
-
-        self.sig_set_state   .connect(self._on_set_state)
-        self.sig_set_volume  .connect(self._on_set_volume)
-        self.sig_set_text    .connect(self._on_set_text)
-        self.sig_set_position.connect(self._on_set_position)
-
-        self._position_window()
-        self.hide()
-
-    # ── Public thread-safe API ─────────────────────────────────────────────
+    # ── Public API ────────────────────────────────────────────────────────────
 
     def set_state(self, state: str) -> None:
-        self.sig_set_state.emit(state)
-
-    def set_volume(self, volume: float) -> None:
-        self.sig_set_volume.emit(volume)
-
-    def set_text(self, text: str) -> None:
-        self.sig_set_text.emit(text)
-
-    def set_position(self, position: str) -> None:
-        self.sig_set_position.emit(position)
-
-    # ── Slots ──────────────────────────────────────────────────────────────
-
-    @Slot(str)
-    def _on_set_state(self, state: str) -> None:
+        self._cancel_timers()
         self._state = state
 
         if state == "IDLE":
-            self._paint_timer.stop()
-            self._done_timer.stop()
-            self.hide()
+            self._win.withdraw()
             return
 
-        self._fade_anim.stop()
-        self.setWindowOpacity(1.0)
+        self._render(state)
+        self._place()
+        self._win.deiconify()
+        self._win.attributes("-alpha", self._opacity)
 
-        if not self.isVisible():
-            self._position_window()
-            self.show()
-
-        if state in ("RECORDING", "TRANSCRIBING"):
-            self._done_timer.stop()
-            self._paint_timer.start()
+        if state == "RECORDING":
+            self._start_bar_anim()
+        elif state == "TRANSCRIBING":
+            self._start_pulse_anim()
         elif state == "DONE":
-            self._paint_timer.start()
-            self._done_timer.start(DONE_LINGER_MS)
+            self._auto_id = self._root.after(1600, self._fade_out)
 
-    @Slot(float)
-    def _on_set_volume(self, volume: float) -> None:
-        self._volume = max(0.0, min(1.0, volume))
+    def set_volume(self, rms: float) -> None:
+        self._volume = min(rms, 1.0)
 
-    @Slot(str)
-    def _on_set_text(self, text: str) -> None:
+    def set_text(self, text: str) -> None:
         self._text = text
 
-    @Slot(str)
-    def _on_set_position(self, position: str) -> None:
-        self._position_key = position
-        self._position_window()
+    def set_position(self, pos: str) -> None:
+        self._pos = pos
+        if self._state != "IDLE":
+            self._place()
 
-    # ── Animation helpers ──────────────────────────────────────────────────
+    def set_opacity(self, opacity: float) -> None:
+        self._opacity = max(0.1, min(1.0, opacity))
+        if self._state != "IDLE":
+            try:
+                self._win.attributes("-alpha", self._opacity)
+            except Exception:
+                pass
 
-    def _tick(self) -> None:
-        self._pulse_angle = (self._pulse_angle + 6) % 360
-        for i in range(BAR_COUNT):
-            self._bar_phases[i] += 0.18
-        self.update()
+    # ── Private ───────────────────────────────────────────────────────────────
 
-    def _start_fade_out(self) -> None:
-        self._paint_timer.stop()
-        self._fade_anim.setStartValue(1.0)
-        self._fade_anim.setEndValue(0.0)
-        self._fade_anim.start()
+    def _render(self, state: str) -> None:
+        c = self._c
+        if state == "RECORDING":
+            c.itemconfig(self._pill, fill=_PILL_BG, outline=_ACCENT, width=1)
+            for b in self._bars:
+                c.itemconfig(b, state="normal")
+            c.itemconfig(self._dot, state="hidden")
+            c.itemconfig(self._txt, state="hidden")
+        elif state == "TRANSCRIBING":
+            c.itemconfig(self._pill, fill=_PILL_BG, outline=_ACCENT, width=2)
+            for b in self._bars:
+                c.itemconfig(b, state="hidden")
+            c.itemconfig(self._dot, state="normal")
+            c.itemconfig(self._txt, state="hidden")
+        elif state == "DONE":
+            c.itemconfig(self._pill, fill=_PILL_BG, outline=_PILL_RIM, width=1)
+            for b in self._bars:
+                c.itemconfig(b, state="hidden")
+            c.itemconfig(self._dot, state="hidden")
+            short = (self._text[:37] + "\u2026") if len(self._text) > 38 else self._text
+            c.itemconfig(self._txt, text=short, state="normal")
 
-    def _on_fade_finished(self) -> None:
-        self.hide()
-        self.setWindowOpacity(1.0)
-        self._state = "IDLE"
+    def _start_bar_anim(self) -> None:
+        total_bw = _BARS * _BW + (_BARS - 1) * _BG_GAP
+        ox = (_W - total_bw) // 2
 
-    # ── Positioning ────────────────────────────────────────────────────────
+        def _tick() -> None:
+            if self._state != "RECORDING":
+                return
+            t = time.time()
+            v = self._volume
+            for i, bid in enumerate(self._bars):
+                wave = 0.5 + 0.5 * math.sin(t * 7.5 + i * 0.65)
+                h    = int(_BH_MIN + (_BH_MAX - _BH_MIN) * v * (0.25 + 0.75 * wave))
+                h    = max(_BH_MIN, min(_BH_MAX, h))
+                x    = ox + i * (_BW + _BG_GAP)
+                cy   = _H // 2
+                self._c.coords(bid, x, cy - h // 2, x + _BW, cy + h // 2)
+            self._anim_id = self._root.after(33, _tick)
 
-    def _position_window(self) -> None:
-        screen = QApplication.primaryScreen().availableGeometry()
-        m = MARGIN
+        _tick()
 
-        positions = {
-            "top-left":      (screen.left() + m,                    screen.top() + m),
-            "top-center":    (screen.center().x() - WIN_W // 2,    screen.top() + m),
-            "top-right":     (screen.right() - WIN_W - m,          screen.top() + m),
-            "bottom-left":   (screen.left() + m,                    screen.bottom() - WIN_H - m),
-            "bottom-center": (screen.center().x() - WIN_W // 2,    screen.bottom() - WIN_H - m),
-            "bottom-right":  (screen.right() - WIN_W - m,          screen.bottom() - WIN_H - m),
+    def _start_pulse_anim(self) -> None:
+        t0 = time.time()
+
+        def _tick() -> None:
+            if self._state != "TRANSCRIBING":
+                return
+            alpha = 0.5 + 0.5 * math.sin((time.time() - t0) * 3.5)
+            r  = 4 + int(3 * alpha)
+            cx, cy = _W // 2, _H // 2
+            self._c.coords(self._dot, cx - r, cy - r, cx + r, cy + r)
+            bv  = int(0x25 + 0x30 * alpha)
+            col = f"#{bv:02x}63EB"
+            self._c.itemconfig(self._pill, outline=col)
+            self._anim_id = self._root.after(33, _tick)
+
+        _tick()
+
+    def _fade_out(self) -> None:
+        alpha = [float(self._opacity)]
+
+        def _step() -> None:
+            alpha[0] = max(0.0, alpha[0] - 0.06)
+            if alpha[0] == 0.0:
+                self.set_state("IDLE")
+                return
+            try:
+                self._win.attributes("-alpha", alpha[0])
+            except Exception:
+                return
+            self._auto_id = self._root.after(28, _step)
+
+        _step()
+
+    def _cancel_timers(self) -> None:
+        for attr in ("_anim_id", "_auto_id"):
+            tid = getattr(self, attr, None)
+            if tid:
+                self._root.after_cancel(tid)
+                setattr(self, attr, None)
+
+    def _place(self) -> None:
+        sw = self._win.winfo_screenwidth()
+        sh = self._win.winfo_screenheight()
+        m  = _EDGE
+        coords = {
+            "bottom-center": ((sw - _W) // 2, sh - _H - m),
+            "bottom-right":  (sw - _W - m,    sh - _H - m),
+            "bottom-left":   (m,               sh - _H - m),
+            "top-center":    ((sw - _W) // 2,  m),
+            "top-right":     (sw - _W - m,     m),
+            "top-left":      (m,               m),
         }
-
-        x, y = positions.get(self._position_key, positions["bottom-center"])
-        self.move(x, y)
-
-    # ── Painting ──────────────────────────────────────────────────────────
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-
-        rect   = self.rect()
-        radius = WIN_H // 2
-
-        if self._state == "TRANSCRIBING":
-            # Breathing border: width and alpha pulse in/out
-            phase = self._pulse_angle * math.pi / 180
-            pulse = abs(math.sin(phase))
-            bw    = 1.0 + 2.5 * pulse
-            ba    = int(80 + 175 * pulse)
-            bc    = QColor(ACCENT.red(), ACCENT.green(), ACCENT.blue(), ba)
-            self._draw_glass_pill(p, rect, radius, border_width=bw, border_color=bc)
-        else:
-            self._draw_glass_pill(p, rect, radius)
-
-        if self._state == "RECORDING":
-            self._draw_recording(p, rect)
-
-    def _draw_glass_pill(
-        self,
-        p: QPainter,
-        pill_rect: QRect,
-        radius: int,
-        border_width: float = 1.0,
-        border_color: QColor | None = None,
-    ) -> None:
-        """Frosted-glass pill: dark base -> top sheen gradient -> rim."""
-        # 1. Dark semi-transparent base
-        p.setBrush(QBrush(GLASS_BG))
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(pill_rect, radius, radius)
-
-        # 2. Top-half sheen (simulates glass reflection)
-        sheen = QLinearGradient(0, pill_rect.top(), 0, pill_rect.top() + WIN_H // 2)
-        sheen.setColorAt(0.0, GLASS_SHEEN)
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setBrush(QBrush(sheen))
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(pill_rect, radius, radius)
-
-        # 3. Border — animatable width and colour
-        color  = border_color if border_color is not None else GLASS_BORDER
-        inset  = max(1, int(border_width / 2) + 1)
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(color, border_width))
-        p.drawRoundedRect(
-            pill_rect.adjusted(inset, inset, -inset, -inset),
-            radius - inset,
-            radius - inset,
-        )
-
-    def _draw_recording(self, p: QPainter, pill_rect: QRect) -> None:
-        """Compact bar visualiser centred inside the pill."""
-        pad_y = 8
-        cy    = WIN_H // 2
-        px    = pill_rect.x() + _BAR_PAD_X   # bars start exactly at left padding
-
-        max_bar_h = WIN_H - pad_y * 2
-
-        for i in range(BAR_COUNT):
-            phase = self._bar_phases[i]
-            wave  = 0.25 + 0.35 * math.sin(phase)
-            h     = max(4, int((wave + self._volume * 0.65) * max_bar_h))
-            h     = min(h, max_bar_h)
-
-            x = px + i * (_BAR_W + _BAR_GAP)
-            y = cy - h // 2
-
-            alpha = int(140 + 115 * (wave + self._volume * 0.5))
-            color = QColor(ACCENT)
-            color.setAlpha(min(255, alpha))
-            p.setBrush(QBrush(color))
-            p.setPen(Qt.NoPen)
-            p.drawRoundedRect(x, y, _BAR_W, h, 2, 2)
+        x, y = coords.get(self._pos, coords["bottom-center"])
+        self._win.geometry(f"{_W}x{_H}+{x}+{y}")
 
 
-# ══════════════════════════════════════════════════════════════════════════
-#  NotifOverlay — hotkey confirmation toast
-# ══════════════════════════════════════════════════════════════════════════
-
-_NOTIF_H       = WIN_H    # same height as main pill
-_NOTIF_LINGER  = 2400     # ms before fade begins
-_NOTIF_FADE    = 380      # ms for fade-out
-
-# Dark text colours for the white-glass pill
-_TXT_LABEL = QColor(28, 42, 62)      # dark navy for function name
-_TXT_SEP   = QColor(138, 155, 175)   # muted blue-grey separator
-_TXT_KEY   = QColor(22, 80, 190)     # blue for the key name (matches ACCENT)
-
-
-class NotifOverlay(QWidget):
+class NotifOverlay:
     """
-    Frosted-glass pill toast shown when a hotkey is set in Settings.
-
-    Renders: •  FunctionName  ·  key
-    Same glass design as OverlayWindow.  Stacks above/below it, never overlaps.
-    Thread-safe via Qt signals.
+    Toast notification pill shown for ~2.4 s when a hotkey changes.
+    Displays:  "  Label  ·  key  "
     """
 
-    sig_show     = Signal(str, str)   # (function_label, key_name)
-    sig_position = Signal(str)
+    _MIN_W = 120
+    _MAX_W = 320
+    _NH    = 30
 
-    def __init__(self) -> None:
-        super().__init__(
-            None,
-            Qt.WindowStaysOnTopHint
-            | Qt.FramelessWindowHint
-            | Qt.Tool
-            | Qt.WindowDoesNotAcceptFocus,
+    def __init__(self, root: tk.Tk) -> None:
+        self._root    = root
+        self._pos     = "bottom-center"
+        self._nw      = 200
+        self._anim_id = None
+        self._auto_id = None
+
+        NH = self._NH
+        w  = tk.Toplevel(root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.attributes("-topmost",          True)
+        w.attributes("-transparentcolor", _CHROMA)
+        w.attributes("-toolwindow",       True)
+        w.config(bg=_CHROMA)
+        w.resizable(False, False)
+        self._win = w
+
+        c = tk.Canvas(w, width=self._nw, height=NH,
+                      bg=_CHROMA, highlightthickness=0, bd=0)
+        c.pack()
+        self._c = c
+
+        self._pill = c.create_polygon(
+            *_pill_pts(self._nw, NH, NH // 2),
+            fill="#1C1D2B", outline="#2D3158", width=1, smooth=True,
         )
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        fam = "Cascadia Code" if _has_font("Cascadia Code") else "Consolas"
+        self._txt = c.create_text(
+            self._nw // 2, NH // 2,
+            text="", fill=_TEXT_HI, font=(fam, 8),
+        )
 
-        self._label   : str   = ""
-        self._key     : str   = ""
-        self._pos_key : str   = "bottom-center"
-        self._pill_w  : int   = 200    # recomputed on each show
-
-        self._linger = QTimer(self)
-        self._linger.setSingleShot(True)
-        self._linger.timeout.connect(self._start_fade)
-
-        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
-        self._fade.setDuration(_NOTIF_FADE)
-        self._fade.setEasingCurve(QEasingCurve.OutCubic)
-        self._fade.finished.connect(self._on_fade_done)
-
-        self.sig_show.connect(self._on_show)
-        self.sig_position.connect(self._on_position)
-
-        self.hide()
-
-    # ── Public thread-safe API ─────────────────────────────────────────────
+    # ── Public API ────────────────────────────────────────────────────────────
 
     def show_hotkey(self, label: str, key: str) -> None:
-        """Show a confirmation toast for a hotkey assignment."""
-        self.sig_show.emit(label, key)
+        text = f"  {label}  \u00b7  {key}  "
+        NH   = self._NH
+        self._c.itemconfig(self._txt, text=text)
+        self._c.update_idletasks()
+
+        bbox = self._c.bbox(self._txt)
+        nw   = max(self._MIN_W, min(self._MAX_W,
+               (bbox[2] - bbox[0] + 28) if bbox else self._nw))
+        self._nw = nw
+
+        self._c.config(width=nw)
+        self._win.geometry(f"{nw}x{NH}")
+        self._c.coords(self._txt, nw // 2, NH // 2)
+        self._c.coords(self._pill, *_pill_pts(nw, NH, NH // 2))
+
+        self._win.attributes("-alpha", 1.0)
+        self._place()
+        self._win.deiconify()
+
+        for attr in ("_auto_id", "_anim_id"):
+            tid = getattr(self, attr, None)
+            if tid:
+                self._root.after_cancel(tid)
+                setattr(self, attr, None)
+
+        self._auto_id = self._root.after(2400, self._fade_out)
 
     def set_position(self, pos: str) -> None:
-        self.sig_position.emit(pos)
+        self._pos = pos
 
-    # ── Slots ──────────────────────────────────────────────────────────────
+    # ── Private ───────────────────────────────────────────────────────────────
 
-    @Slot(str)
-    def _on_position(self, pos: str) -> None:
-        self._pos_key = pos
+    def _fade_out(self) -> None:
+        alpha = [1.0]
 
-    @Slot(str, str)
-    def _on_show(self, label: str, key: str) -> None:
-        self._label = label
-        self._key   = key
-        self._recompute_size()
-        self._reposition()
-        # Restart if already visible
-        self._linger.stop()
-        self._fade.stop()
-        self.setWindowOpacity(1.0)
-        self.show()
-        self.raise_()
-        self.update()
-        self._linger.start(_NOTIF_LINGER)
+        def _step() -> None:
+            alpha[0] = max(0.0, alpha[0] - 0.07)
+            if alpha[0] == 0.0:
+                self._win.withdraw()
+                return
+            try:
+                self._win.attributes("-alpha", alpha[0])
+            except Exception:
+                return
+            self._anim_id = self._root.after(28, _step)
 
-    # ── Size / position ────────────────────────────────────────────────────
+        _step()
 
-    def _recompute_size(self) -> None:
-        fm_lbl = QFontMetrics(QFont("Segoe UI", 10))
-        fm_key = QFontMetrics(QFont("Cascadia Code", 9))
-        text_w = (
-            fm_lbl.horizontalAdvance(self._label)
-            + fm_lbl.horizontalAdvance("  \u00b7  ")   # middle dot separator
-            + fm_key.horizontalAdvance(self._key)
-        )
-        # left radius (dot) + gap + text + right padding
-        self._pill_w = max(180, _NOTIF_H + 4 + text_w + 20)
-        self.setFixedSize(self._pill_w, _NOTIF_H)
-
-    def _reposition(self) -> None:
-        screen = QApplication.primaryScreen().availableGeometry()
-        m   = MARGIN
-        gap = WIN_H + 8   # offset from main overlay (stack above/below)
-        hw  = self._pill_w // 2
-
-        positions = {
-            # top positions: notif appears BELOW the main overlay
-            "top-left":      (screen.left() + m,               screen.top()    + m + gap),
-            "top-center":    (screen.center().x() - hw,        screen.top()    + m + gap),
-            "top-right":     (screen.right() - self._pill_w - m, screen.top() + m + gap),
-            # bottom positions: notif appears ABOVE the main overlay
-            "bottom-left":   (screen.left() + m,               screen.bottom() - WIN_H - m - gap),
-            "bottom-center": (screen.center().x() - hw,        screen.bottom() - WIN_H - m - gap),
-            "bottom-right":  (screen.right() - self._pill_w - m, screen.bottom() - WIN_H - m - gap),
+    def _place(self) -> None:
+        sw = self._win.winfo_screenwidth()
+        sh = self._win.winfo_screenheight()
+        nw, NH = self._nw, self._NH
+        m  = _EDGE
+        coords = {
+            "bottom-center": ((sw - nw) // 2, sh - m - _H - NH - 8),
+            "bottom-right":  (sw - nw - m,    sh - m - _H - NH - 8),
+            "bottom-left":   (m,               sh - m - _H - NH - 8),
+            "top-center":    ((sw - nw) // 2,  m + _H + 8),
+            "top-right":     (sw - nw - m,     m + _H + 8),
+            "top-left":      (m,               m + _H + 8),
         }
-        x, y = positions.get(self._pos_key, positions["bottom-center"])
-        self.move(x, y)
-
-    # ── Fade ──────────────────────────────────────────────────────────────
-
-    def _start_fade(self) -> None:
-        self._fade.setStartValue(1.0)
-        self._fade.setEndValue(0.0)
-        self._fade.start()
-
-    def _on_fade_done(self) -> None:
-        self.hide()
-        self.setWindowOpacity(1.0)
-
-    # ── Paint ─────────────────────────────────────────────────────────────
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-
-        r  = self.rect()
-        hr = _NOTIF_H // 2   # corner radius = half-height → perfect pill
-
-        # 1. Glass base
-        p.setBrush(QBrush(GLASS_BG))
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(r, hr, hr)
-
-        # 2. Top-half sheen
-        sheen = QLinearGradient(0, r.top(), 0, r.top() + hr)
-        sheen.setColorAt(0.0, GLASS_SHEEN)
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setBrush(QBrush(sheen))
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(r, hr, hr)
-
-        # 3. Border
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(GLASS_BORDER, 1.0))
-        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), hr - 1, hr - 1)
-
-        # 4. Blue accent dot — centred on the left lobe
-        cy = _NOTIF_H // 2
-        p.setBrush(QBrush(ACCENT))
-        p.setPen(Qt.NoPen)
-        p.drawEllipse(hr - 3, cy - 3, 6, 6)
-
-        # 5. Text  ─ function label  ·  key
-        tx       = hr + 9        # text starts after the dot
-        baseline = cy + 5        # optical vertical centre
-
-        # Function label
-        lbl_font = QFont("Segoe UI", 10)
-        p.setFont(lbl_font)
-        p.setPen(QPen(_TXT_LABEL))
-        p.drawText(tx, baseline, self._label)
-
-        fm_lbl  = QFontMetrics(lbl_font)
-        lbl_w   = fm_lbl.horizontalAdvance(self._label)
-        sep     = "  \u00b7  "   # " · "
-
-        # Separator
-        p.setPen(QPen(_TXT_SEP))
-        p.drawText(tx + lbl_w, baseline, sep)
-        sep_w = fm_lbl.horizontalAdvance(sep)
-
-        # Key name (monospace, blue)
-        p.setFont(QFont("Cascadia Code", 9))
-        p.setPen(QPen(_TXT_KEY))
-        p.drawText(tx + lbl_w + sep_w, baseline, self._key)
+        x, y = coords.get(self._pos, coords["bottom-center"])
+        self._win.geometry(f"{nw}x{NH}+{x}+{y}")

@@ -1,933 +1,672 @@
 """
 settings.py
 -----------
-Settings window for Mumblr.
-Sidebar navigation · per-section content panels · resizable normal window.
+Settings dialog built with CustomTkinter.
+Dark-themed sidebar navigation, 5 pages, live config updates.
+No PySide6 dependency.
+
+Usage
+-----
+    dlg = SettingsDialog(tk_root, config_dict, on_save=callback)
+    dlg.show()       # raises if already visible
+    dlg.is_visible() # True while open
 """
 
-import os
+import threading
+import tkinter as tk
 
-from PySide6.QtCore import (
-    Qt, Signal, QTimer, Slot,
-    QPropertyAnimation, QEasingCurve, QAbstractAnimation,
-)
-from PySide6.QtGui import QColor, QFont, QPainter, QPixmap, QCursor, QPalette
-from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QComboBox, QSlider, QScrollArea, QStackedWidget,
-    QFrame, QSizePolicy, QGraphicsOpacityEffect, QApplication,
-)
-
-try:
-    from PySide6.QtSvg import QSvgRenderer
-    _HAS_SVG = True
-except ImportError:
-    _HAS_SVG = False
-
+import customtkinter as ctk
 import keyboard
-import sounddevice as sd
 
+# ── Theme ─────────────────────────────────────────────────────────────────────
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
 
-# ── Palette ───────────────────────────────────────────────────────────────
-_BG       = "#0C0D10"      # main content bg
-_SIDEBAR  = "#090A0D"      # sidebar bg
-_SURFACE  = "#111318"      # group card surface
-_ROW_HVR  = "#0F1318"      # row hover tint
-_INPUT    = "#0A0C11"      # input fields
-_SEP      = "#181C24"      # divider lines
-_BORDER   = "#1D2230"      # card / input borders
-_BORDER_I = "#252C3C"      # interactive border (hover)
-_BORDER_F = "#4A6CF7"      # focused border
-_ACCENT   = "#4A6CF7"      # indigo-blue accent
-_ACCENT_H = "#3A5CE8"      # accent hover
-_GREEN    = "#10B981"      # save / success
-_GREEN_H  = "#0EA572"
-_TEXT     = "#E8EDF5"      # primary text
-_TEXT_DIM = "#8E9AB5"      # secondary text
-_MUTED    = "#45526A"      # muted / placeholder
-_LABEL    = "#6B7A99"      # setting row label
-_NAV_ACT  = "#0F1723"      # active nav item bg
-_PILL_OFF = "#0E1220"      # inactive device pill
+_BG      = "#0C0D10"
+_SIDEBAR = "#090A0D"
+_SURFACE = "#111318"
+_BORDER  = "#1E2130"
+_ACCENT  = "#4A6CF7"
+_ACCENT_H = "#5F7EFF"
+_ACCENT_DIM = "#1E2860"
+_TEXT    = "#E8EDF5"
+_MUTED   = "#45526A"
+_DANGER  = "#EF4444"
 
-# ── Data ──────────────────────────────────────────────────────────────────
-LANGUAGES = [
-    ("en", "English"),       ("zh", "Chinese"),      ("de", "German"),
-    ("es", "Spanish"),       ("ru", "Russian"),       ("ko", "Korean"),
-    ("fr", "French"),        ("ja", "Japanese"),      ("pt", "Portuguese"),
-    ("tr", "Turkish"),       ("pl", "Polish"),        ("nl", "Dutch"),
-    ("ar", "Arabic"),        ("sv", "Swedish"),       ("it", "Italian"),
-    ("id", "Indonesian"),    ("hi", "Hindi"),         ("fi", "Finnish"),
-    ("vi", "Vietnamese"),    ("uk", "Ukrainian"),     ("el", "Greek"),
-    ("cs", "Czech"),         ("ro", "Romanian"),      ("da", "Danish"),
-    ("hu", "Hungarian"),     ("no", "Norwegian"),     ("th", "Thai"),
-    ("he", "Hebrew"),        ("auto", "Auto-detect"),
-]
-MODELS = [
-    ("tiny",           "Tiny  \u00b7  ~75 MB"),
-    ("base",           "Base  \u00b7  ~150 MB"),
-    ("small",          "Small  \u00b7  ~500 MB"),
-    ("medium",         "Medium  \u00b7  ~1.5 GB"),
-    ("large-v3-turbo", "Large V3 Turbo  \u00b7  ~3 GB"),
-]
-NAV_ITEMS = [
-    ("general", "General"),
-    ("model",   "Model"),
-    ("audio",   "Audio"),
-    ("overlay", "Overlay"),
-    ("hotkeys", "Hotkeys"),
+# ── Data tables ───────────────────────────────────────────────────────────────
+_LANGUAGES = [
+    ("Auto-detect", "auto"),
+    ("English",     "en"),
+    ("Spanish",     "es"),
+    ("French",      "fr"),
+    ("German",      "de"),
+    ("Italian",     "it"),
+    ("Portuguese",  "pt"),
+    ("Dutch",       "nl"),
+    ("Polish",      "pl"),
+    ("Russian",     "ru"),
+    ("Japanese",    "ja"),
+    ("Korean",      "ko"),
+    ("Chinese",     "zh"),
+    ("Arabic",      "ar"),
+    ("Turkish",     "tr"),
+    ("Ukrainian",   "uk"),
+    ("Vietnamese",  "vi"),
+    ("Hindi",       "hi"),
 ]
 
+_MODELS = [
+    ("tiny          (~75 MB)",      "tiny"),
+    ("base          (~145 MB)",     "base"),
+    ("small         (~465 MB)",     "small"),
+    ("medium        (~1.5 GB)",     "medium"),
+    ("large-v3-turbo (~809 MB)",    "large-v3-turbo"),
+]
 
-# ── Global stylesheet ──────────────────────────────────────────────────────
-_QSS = f"""
-* {{ outline: none; }}
+_NAV = ["General", "Model", "Audio", "Overlay", "Hotkeys"]
 
-QMainWindow, QWidget#root {{
-    background: {_BG};
-}}
-QLabel {{
-    color: {_TEXT};
-    background: transparent;
-}}
-
-/* ── Scrollbar ── */
-QScrollArea {{ border: none; background: transparent; }}
-QScrollBar:vertical {{
-    background: transparent; width: 3px; margin: 0;
-}}
-QScrollBar::handle:vertical {{
-    background: {_BORDER};
-    border-radius: 2px;
-    min-height: 24px;
-}}
-QScrollBar::add-line:vertical,
-QScrollBar::sub-line:vertical {{ height: 0; }}
-QScrollBar::add-page:vertical,
-QScrollBar::sub-page:vertical {{ background: none; }}
-
-/* ── Combo ── */
-QComboBox {{
-    background: {_INPUT};
-    color: {_TEXT};
-    border: 1px solid {_BORDER};
-    border-radius: 7px;
-    padding: 0 12px;
-    font-size: 13px;
-    font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
-    min-height: 34px;
-    selection-background-color: transparent;
-}}
-QComboBox:hover {{ border-color: {_BORDER_I}; }}
-QComboBox:focus {{ border-color: {_ACCENT}; }}
-QComboBox::drop-down {{ border: none; width: 28px; }}
-QComboBox::down-arrow {{
-    image: none;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid {_MUTED};
-    margin-right: 10px;
-}}
-QComboBox QAbstractItemView {{
-    background: #0E1118;
-    color: {_TEXT};
-    border: 1px solid {_BORDER};
-    border-radius: 7px;
-    selection-background-color: {_ACCENT};
-    padding: 4px;
-    outline: none;
-}}
-
-/* ── Slider ── */
-QSlider::groove:horizontal {{
-    background: {_BORDER};
-    height: 2px;
-    border-radius: 1px;
-}}
-QSlider::handle:horizontal {{
-    background: {_ACCENT};
-    width: 14px; height: 14px;
-    margin: -6px 0;
-    border-radius: 7px;
-}}
-QSlider::handle:horizontal:hover {{ background: {_ACCENT_H}; }}
-QSlider::sub-page:horizontal {{
-    background: {_ACCENT};
-    border-radius: 1px;
-}}
-"""
+_POSITIONS = [
+    ["top-left",    "top-center",    "top-right"],
+    ["bottom-left", "bottom-center", "bottom-right"],
+]
+_POS_LABEL = {
+    "top-left": "↖", "top-center": "↑", "top-right": "↗",
+    "bottom-left": "↙", "bottom-center": "↓", "bottom-right": "↘",
+}
 
 
-# ══════════════════════════════════════════════════════════════════════════
-#  ToggleSwitch
-# ══════════════════════════════════════════════════════════════════════════
-class ToggleSwitch(QWidget):
-    toggled = Signal(bool)
+# ── Helper widgets ────────────────────────────────────────────────────────────
 
-    def __init__(self, checked: bool = False, parent=None):
-        super().__init__(parent)
-        self._checked = checked
-        self._pos     = 1.0 if checked else 0.0
-        self._target  = self._pos
-        self.setFixedSize(38, 20)
-        self.setCursor(QCursor(Qt.PointingHandCursor))
-        self._timer = QTimer(self)
-        self._timer.setInterval(10)
-        self._timer.timeout.connect(self._tick)
+class _HotkeyButton(ctk.CTkButton):
+    """Click to capture the next key press from the keyboard library."""
 
-    def isChecked(self):  return self._checked
+    def __init__(self, parent, value: str = "", on_change=None, **kw):
+        self._value      = value
+        self._on_change  = on_change
+        self._hook       = None
+        self._listening  = False
+        super().__init__(
+            parent,
+            text=value or "— none —",
+            fg_color=_SURFACE,
+            hover_color=_ACCENT_DIM,
+            text_color=_TEXT,
+            border_color=_BORDER,
+            border_width=1,
+            corner_radius=6,
+            font=ctk.CTkFont("Cascadia Code", 11),
+            width=140, height=30,
+            command=self._toggle_listen,
+            **kw,
+        )
 
-    def setChecked(self, v: bool):
-        self._checked = v
-        self._pos = self._target = 1.0 if v else 0.0
-        self.update()
+    def get(self) -> str:
+        return self._value
 
-    def mousePressEvent(self, _e):
-        self._checked = not self._checked
-        self._target  = 1.0 if self._checked else 0.0
-        self._timer.start()
-        self.toggled.emit(self._checked)
+    def set(self, value: str) -> None:
+        self._value = value
+        self.configure(text=value or "— none —", fg_color=_SURFACE,
+                       text_color=_TEXT)
 
-    def _tick(self):
-        d = self._target - self._pos
-        if abs(d) < 0.025:
-            self._pos = self._target
-            self._timer.stop()
+    def _toggle_listen(self) -> None:
+        if self._listening:
+            self._stop_listen()
         else:
-            self._pos += d * 0.20
-        self.update()
+            self._start_listen()
 
-    def paintEvent(self, _e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        t = self._pos
-        # off: dark border → on: indigo accent
-        r = int(0x1D + (0x4A - 0x1D) * t)
-        g = int(0x22 + (0x6C - 0x22) * t)
-        b = int(0x30 + (0xF7 - 0x30) * t)
-        p.setBrush(QColor(r, g, b))
-        p.setPen(Qt.NoPen)
-        p.drawRoundedRect(0, 0, 38, 20, 10, 10)
-        thumb = int(1 + t * 18)
-        p.setBrush(QColor("#EEF2FF"))
-        p.drawEllipse(thumb, 1, 18, 18)
-
-
-# ══════════════════════════════════════════════════════════════════════════
-#  HotkeyButton
-# ══════════════════════════════════════════════════════════════════════════
-class HotkeyButton(QPushButton):
-    hotkey_changed = Signal(str)
-    _captured      = Signal(str)
-
-    _BASE = f"""
-        QPushButton {{
-            background: {_INPUT}; color: {_TEXT};
-            border: 1px solid {_BORDER}; border-radius: 7px;
-            padding: 0 14px; font-size: 12px;
-            font-family: 'Cascadia Code', 'Consolas', monospace;
-            text-align: left;
-            min-height: 34px;
-        }}
-        QPushButton:hover {{ border-color: {_BORDER_I}; }}
-    """
-    _LISTEN = f"""
-        QPushButton {{
-            background: {_INPUT}; color: {_ACCENT};
-            border: 1px solid {_ACCENT}; border-radius: 7px;
-            padding: 0 14px; font-size: 12px;
-            font-family: 'Cascadia Code', 'Consolas', monospace;
-            text-align: left;
-            min-height: 34px;
-        }}
-    """
-
-    def __init__(self, current: str = "", parent=None):
-        super().__init__(parent)
-        self._hotkey   = current
-        self._listening = False
-        self._hook      = None
-        self.setCursor(QCursor(Qt.PointingHandCursor))
-        self.setStyleSheet(self._BASE)
-        self._refresh()
-        self.clicked.connect(self._start)
-        self._captured.connect(self._done)
-
-    def hotkey(self): return self._hotkey
-
-    def set_hotkey(self, k: str):
-        self._hotkey = k
-        self._refresh()
-
-    def _refresh(self):
-        self.setText(self._hotkey if self._hotkey else "Click to set\u2026")
-
-    def _start(self):
-        if self._listening: return
+    def _start_listen(self) -> None:
         self._listening = True
-        self.setText("Press a key\u2026")
-        self.setStyleSheet(self._LISTEN)
-        self._hook = keyboard.on_press(self._on_key)
+        self.configure(text="Press a key…", fg_color=_ACCENT,
+                       text_color="#ffffff")
+        self._hook = keyboard.hook(self._on_key, suppress=False)
 
-    def _on_key(self, ev):
-        self._captured.emit(self._hotkey if ev.name == "escape" else ev.name)
-
-    @Slot(str)
-    def _done(self, key: str):
-        if self._hook:
-            try: keyboard.unhook(self._hook)
-            except Exception: pass
-            self._hook = None
+    def _stop_listen(self) -> None:
         self._listening = False
-        self._hotkey    = key
-        self._refresh()
-        self.setStyleSheet(self._BASE)
-        self.hotkey_changed.emit(key)
-
-    def closeEvent(self, ev):
         if self._hook:
-            try: keyboard.unhook(self._hook)
-            except Exception: pass
-        super().closeEvent(ev)
+            keyboard.unhook(self._hook)
+            self._hook = None
+        self.configure(fg_color=_SURFACE, text_color=_TEXT,
+                       text=self._value or "— none —")
+
+    def _on_key(self, event) -> None:
+        if event.event_type != "down":
+            return
+        name = event.name
+        # Ignore lone modifiers
+        if name in ("shift", "ctrl", "alt", "windows", "caps lock"):
+            return
+        keyboard.unhook(self._hook)
+        self._hook      = None
+        self._listening = False
+        self._value     = name
+        # Schedule UI update on the main thread
+        self.after(0, lambda: self.configure(
+            text=name, fg_color=_SURFACE, text_color=_TEXT))
+        if self._on_change:
+            self.after(0, lambda: self._on_change(name))
 
 
-# ══════════════════════════════════════════════════════════════════════════
-#  PositionPicker
-# ══════════════════════════════════════════════════════════════════════════
-class PositionPicker(QWidget):
-    position_changed = Signal(str)
+class _PositionPicker(ctk.CTkFrame):
+    """2×3 grid of arrow buttons for overlay position selection."""
 
-    _GRID = [
-        ("top-left",    "top-center",    "top-right"),
-        ("bottom-left", "bottom-center", "bottom-right"),
-    ]
+    def __init__(self, parent, value: str = "bottom-center", on_change=None, **kw):
+        super().__init__(parent, fg_color=_SURFACE, corner_radius=8, **kw)
+        self._value     = value
+        self._on_change = on_change
+        self._btns: dict = {}
 
-    def __init__(self, current="bottom-center", parent=None):
-        super().__init__(parent)
-        self._current  = current
-        self._buttons: dict[str, QPushButton] = {}
-        from PySide6.QtWidgets import QGridLayout
-        lay = QGridLayout(self)
-        lay.setSpacing(5)
-        lay.setContentsMargins(0, 0, 0, 0)
-        for r, row in enumerate(self._GRID):
-            for c, pid in enumerate(row):
-                btn = QPushButton()
-                btn.setFixedSize(36, 22)
-                btn.setCursor(QCursor(Qt.PointingHandCursor))
-                btn.clicked.connect(lambda _, p=pid: self._pick(p))
-                self._buttons[pid] = btn
-                lay.addWidget(btn, r, c)
-        self._redraw()
-
-    def position(self): return self._current
-
-    def setPosition(self, pos: str):
-        self._current = pos
-        self._redraw()
-
-    def _pick(self, pos: str):
-        self._current = pos
-        self._redraw()
-        self.position_changed.emit(pos)
-
-    def _redraw(self):
-        for pid, btn in self._buttons.items():
-            if pid == self._current:
-                btn.setStyleSheet(
-                    f"QPushButton {{ background:{_ACCENT}; border:none; border-radius:5px; }}"
+        for row, row_positions in enumerate(_POSITIONS):
+            for col, pos in enumerate(row_positions):
+                btn = ctk.CTkButton(
+                    self,
+                    text=_POS_LABEL[pos],
+                    width=44, height=36,
+                    fg_color=_ACCENT if pos == value else _BORDER,
+                    hover_color=_ACCENT_H,
+                    text_color=_TEXT,
+                    corner_radius=6,
+                    font=ctk.CTkFont("Segoe UI", 14),
+                    command=lambda p=pos: self._select(p),
                 )
-            else:
-                btn.setStyleSheet(f"""
-                    QPushButton {{ background:{_BORDER}; border:none; border-radius:5px; }}
-                    QPushButton:hover {{ background:{_BORDER_I}; }}
-                """)
+                btn.grid(row=row, column=col, padx=4, pady=4)
+                self._btns[pos] = btn
+
+    def get(self) -> str:
+        return self._value
+
+    def set(self, value: str) -> None:
+        self._select(value)
+
+    def _select(self, pos: str) -> None:
+        if pos in self._btns:
+            for p, btn in self._btns.items():
+                btn.configure(fg_color=_ACCENT if p == pos else _BORDER)
+        self._value = pos
+        if self._on_change:
+            self._on_change(pos)
 
 
-# ══════════════════════════════════════════════════════════════════════════
-#  Helpers — layout primitives
-# ══════════════════════════════════════════════════════════════════════════
+# ── Utility builders ──────────────────────────────────────────────────────────
 
-def _sep():
-    line = QFrame()
-    line.setFrameShape(QFrame.HLine)
-    line.setFixedHeight(1)
-    line.setStyleSheet(f"background:{_SEP}; border:none;")
-    return line
-
-
-def _label(text: str) -> QLabel:
-    l = QLabel(text)
-    l.setStyleSheet(
-        f"color:{_LABEL}; font-size:13px; "
-        f"font-family:'Segoe UI Variable Text','Segoe UI',sans-serif;"
+def _section(parent, title: str) -> ctk.CTkLabel:
+    lbl = ctk.CTkLabel(
+        parent, text=title.upper(),
+        font=ctk.CTkFont("Segoe UI", 9, "bold"),
+        text_color=_MUTED, anchor="w",
     )
-    l.setFixedWidth(120)
-    return l
+    lbl.pack(fill="x", pady=(14, 4))
+    return lbl
 
 
-class _Row(QWidget):
-    """A single settings row with hover highlight."""
-
-    def __init__(self, label: str, widget: QWidget, stretch=True, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(52)
-
-        h = QHBoxLayout(self)
-        h.setContentsMargins(20, 0, 20, 0)
-        h.setSpacing(16)
-        h.addWidget(_label(label))
-        if stretch:
-            h.addWidget(widget, 1)
-        else:
-            h.addWidget(widget)
-            h.addStretch()
-
-    def enterEvent(self, _e):
-        self.setStyleSheet(f"background:{_ROW_HVR};")
-
-    def leaveEvent(self, _e):
-        self.setStyleSheet("")
+def _card(parent) -> ctk.CTkFrame:
+    f = ctk.CTkFrame(parent, fg_color=_SURFACE, corner_radius=8,
+                     border_color=_BORDER, border_width=1)
+    f.pack(fill="x", pady=(0, 2))
+    return f
 
 
-class _Group(QWidget):
-    """Vertically stacked rows, no visual container."""
-
-    def __init__(self, *rows, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet("QWidget { background: transparent; border: none; }")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-        for i, row in enumerate(rows):
-            lay.addWidget(row)
-            if i < len(rows) - 1:
-                lay.addWidget(_sep())
+def _row(card) -> ctk.CTkFrame:
+    r = ctk.CTkFrame(card, fg_color="transparent")
+    r.pack(fill="x", padx=14, pady=8)
+    return r
 
 
-class _SectionHeader(QWidget):
-    def __init__(self, title: str, desc: str, parent=None):
-        super().__init__(parent)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 4)
-        lay.setSpacing(4)
-
-        t = QLabel(title)
-        t.setStyleSheet(
-            f"color:{_TEXT}; font-size:18px; font-weight:700; "
-            f"font-family:'Segoe UI Variable Display','Segoe UI',sans-serif; "
-            f"letter-spacing:-0.2px;"
-        )
-        d = QLabel(desc)
-        d.setStyleSheet(
-            f"color:{_MUTED}; font-size:12px; "
-            f"font-family:'Segoe UI Variable Text','Segoe UI',sans-serif;"
-        )
-
-        lay.addWidget(t)
-        lay.addWidget(d)
+def _label(row, text: str, sub: str = "") -> None:
+    f = ctk.CTkFrame(row, fg_color="transparent")
+    f.pack(side="left", fill="x", expand=True)
+    ctk.CTkLabel(f, text=text, font=ctk.CTkFont("Segoe UI", 12),
+                 text_color=_TEXT, anchor="w").pack(anchor="w")
+    if sub:
+        ctk.CTkLabel(f, text=sub, font=ctk.CTkFont("Segoe UI", 10),
+                     text_color=_MUTED, anchor="w").pack(anchor="w")
 
 
-# ══════════════════════════════════════════════════════════════════════════
-#  NavButton
-# ══════════════════════════════════════════════════════════════════════════
-class _NavBtn(QPushButton):
-    def __init__(self, label: str, parent=None):
-        super().__init__(label, parent)
-        self.setCheckable(True)
-        self.setCursor(QCursor(Qt.PointingHandCursor))
-        self.setFixedHeight(32)
-        self._set(False)
+# ── Main dialog ───────────────────────────────────────────────────────────────
 
-    def setActive(self, v: bool):
-        self.setChecked(v)
-        self._set(v)
+class SettingsDialog:
+    """
+    Dark-themed settings window.
 
-    def _set(self, on: bool):
-        if on:
-            self.setStyleSheet(f"""
-                QPushButton {{
-                    background: {_NAV_ACT};
-                    color: {_TEXT};
-                    border: none;
-                    border-radius: 7px;
-                    padding: 0 14px;
-                    font-size: 13px;
-                    font-weight: 600;
-                    font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
-                    text-align: left;
-                }}
-            """)
-        else:
-            self.setStyleSheet(f"""
-                QPushButton {{
-                    background: transparent;
-                    color: {_MUTED};
-                    border: none;
-                    border-radius: 7px;
-                    padding: 0 14px;
-                    font-size: 13px;
-                    font-weight: 400;
-                    font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
-                    text-align: left;
-                }}
-                QPushButton:hover {{
-                    background: {_ROW_HVR};
-                    color: {_TEXT_DIM};
-                }}
-            """)
+    Parameters
+    ----------
+    root     : tk.Tk — the application root window
+    config   : dict  — current config (will not be mutated)
+    on_save  : callable(dict) — called with the new config when user clicks Save
+    """
 
+    WIDTH  = 720
+    HEIGHT = 520
 
-# ══════════════════════════════════════════════════════════════════════════
-#  FadeStack — QStackedWidget with opacity cross-fade
-# ══════════════════════════════════════════════════════════════════════════
-class _FadeStack(QStackedWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._anim: QPropertyAnimation | None = None
+    def __init__(self, root: tk.Tk, config: dict, on_save=None) -> None:
+        self._root    = root
+        self._cfg     = dict(config)
+        self._on_save = on_save
+        self._win     = None
 
-    def switchTo(self, index: int):
-        if index == self.currentIndex():
+    # ── Public ────────────────────────────────────────────────────────────────
+
+    def show(self) -> None:
+        if self._win and self._win.winfo_exists():
+            self._win.lift()
+            self._win.focus_force()
             return
-        widget = self.widget(index)
-        if widget is None:
-            return
+        self._build()
 
-        fx = QGraphicsOpacityEffect(widget)
-        widget.setGraphicsEffect(fx)
-        self.setCurrentIndex(index)
+    def is_visible(self) -> bool:
+        return bool(self._win and self._win.winfo_exists()
+                    and self._win.winfo_viewable())
 
-        anim = QPropertyAnimation(fx, b"opacity", self)
-        anim.setDuration(150)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setEasingCurve(QEasingCurve.OutCubic)
-        anim.finished.connect(lambda: widget.setGraphicsEffect(None))
-        anim.start(QAbstractAnimation.DeleteWhenStopped)
-        self._anim = anim
+    def raise_(self) -> None:
+        if self._win and self._win.winfo_exists():
+            self._win.lift()
 
+    # ── Build ─────────────────────────────────────────────────────────────────
 
-# ══════════════════════════════════════════════════════════════════════════
-#  SettingsDialog
-# ══════════════════════════════════════════════════════════════════════════
-class SettingsDialog(QMainWindow):
-    """Mumblr Settings — normal resizable window."""
+    def _build(self) -> None:
+        win = ctk.CTkToplevel(self._root)
+        win.title("Mumblr — Settings")
+        win.geometry(f"{self.WIDTH}x{self.HEIGHT}")
+        win.resizable(False, False)
+        win.configure(fg_color=_BG)
+        win.protocol("WM_DELETE_WINDOW", self._close)
+        # Prevent brief white flash on Windows
+        win.attributes("-alpha", 0)
+        win.after(80, lambda: win.attributes("-alpha", 1))
+        self._win = win
 
-    config_saved = Signal(dict)
+        # ── Layout ────────────────────────────────────────────────────────
+        sidebar = ctk.CTkFrame(win, width=175, fg_color=_SIDEBAR,
+                               corner_radius=0)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
 
-    def __init__(self, config: dict, parent=None):
-        super().__init__(parent)
-        self._config = dict(config)
+        content = ctk.CTkFrame(win, fg_color=_BG, corner_radius=0)
+        content.pack(side="left", fill="both", expand=True)
 
-        self.setWindowTitle("Mumblr \u2014 Settings")
-        self.setMinimumSize(540, 460)
-        self.resize(640, 560)
-        self.setStyleSheet(_QSS)
+        self._content = content
 
-        central = QWidget()
-        central.setObjectName("root")
-        self.setCentralWidget(central)
+        # ── Sidebar ───────────────────────────────────────────────────────
+        # Logo
+        logo_wrap = ctk.CTkFrame(sidebar, fg_color=_SIDEBAR, height=68)
+        logo_wrap.pack(fill="x")
+        logo_wrap.pack_propagate(False)
+        ctk.CTkLabel(
+            logo_wrap, text="mumblr",
+            font=ctk.CTkFont("Segoe UI", 20, "bold"),
+            text_color=_TEXT,
+        ).place(relx=0.5, rely=0.5, anchor="center")
 
-        root = QHBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        # Separator
+        ctk.CTkFrame(sidebar, height=1, fg_color=_BORDER).pack(fill="x",
+                                                                 padx=10)
 
-        self._nav_btns: dict[str, _NavBtn] = {}
-        root.addWidget(self._build_sidebar(), 0)
-        root.addWidget(self._build_content(), 1)
+        nav_frame = ctk.CTkFrame(sidebar, fg_color=_SIDEBAR)
+        nav_frame.pack(fill="both", expand=True, pady=8)
 
-        self._load_values()
-        self._go("general")
+        self._nav_btns: dict = {}
+        for name in _NAV:
+            btn = ctk.CTkButton(
+                nav_frame, text=name,
+                anchor="w",
+                fg_color="transparent",
+                text_color=_MUTED,
+                hover_color="#181922",
+                font=ctk.CTkFont("Segoe UI", 12),
+                corner_radius=6,
+                height=34,
+                command=lambda n=name: self._show_page(n),
+            )
+            btn.pack(fill="x", padx=8, pady=1)
+            self._nav_btns[name] = btn
 
-    # ── Sidebar ────────────────────────────────────────────────────────
+        ctk.CTkLabel(
+            sidebar, text="v1.0",
+            font=ctk.CTkFont("Segoe UI", 9),
+            text_color=_MUTED,
+        ).pack(pady=10)
 
-    def _build_sidebar(self) -> QWidget:
-        sb = QWidget()
-        sb.setFixedWidth(176)
-        sb.setStyleSheet(f"""
-            QWidget {{
-                background: {_SIDEBAR};
-                border-right: 1px solid {_SEP};
-            }}
-        """)
+        # ── Pages ─────────────────────────────────────────────────────────
+        self._pages: dict = {}
+        self._current_page: str = ""
 
-        lay = QVBoxLayout(sb)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
+        for name, builder in [
+            ("General", self._page_general),
+            ("Model",   self._page_model),
+            ("Audio",   self._page_audio),
+            ("Overlay", self._page_overlay),
+            ("Hotkeys", self._page_hotkeys),
+        ]:
+            frame = ctk.CTkScrollableFrame(
+                content, fg_color=_BG, corner_radius=0,
+                scrollbar_button_color=_BORDER,
+                scrollbar_button_hover_color=_MUTED,
+            )
+            builder(frame)
+            self._pages[name] = frame
 
-        # ── Header / logo area
-        hdr = QWidget()
-        hdr.setFixedHeight(64)
-        hdr.setStyleSheet(f"background: {_SIDEBAR}; border: none;")
-        hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(16, 0, 16, 0)
-        hl.setSpacing(10)
+        # Save button strip
+        save_bar = ctk.CTkFrame(content, fg_color=_SIDEBAR,
+                                corner_radius=0, height=52)
+        save_bar.pack(side="bottom", fill="x")
+        save_bar.pack_propagate(False)
+        ctk.CTkButton(
+            save_bar, text="Save",
+            fg_color=_ACCENT, hover_color=_ACCENT_H,
+            text_color="#ffffff",
+            font=ctk.CTkFont("Segoe UI", 12, "bold"),
+            width=100, height=34, corner_radius=6,
+            command=self._save,
+        ).place(relx=1.0, rely=0.5, anchor="e", x=-16)
 
-        logo = QLabel()
-        _root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        svg_path  = os.path.join(_root_dir, "assets", "file.svg")
-        if _HAS_SVG and os.path.exists(svg_path):
-            rdr = QSvgRenderer(svg_path)
-            pix = QPixmap(24, 24)
-            pix.fill(Qt.transparent)
-            ptr = QPainter(pix)
-            rdr.render(ptr)
-            ptr.end()
-            logo.setPixmap(pix)
-        logo.setFixedSize(24, 24)
+        self._show_page("General")
 
-        name = QLabel("Mumblr")
-        name.setStyleSheet(
-            f"color:{_TEXT}; font-size:14px; font-weight:700; "
-            f"font-family:'Segoe UI Variable Display','Segoe UI',sans-serif; "
-            f"border:none;"
+    # ── Page switching ────────────────────────────────────────────────────────
+
+    def _show_page(self, name: str) -> None:
+        if self._current_page:
+            self._pages[self._current_page].pack_forget()
+            self._nav_btns[self._current_page].configure(
+                fg_color="transparent", text_color=_MUTED)
+        self._current_page = name
+        # leave 52px for save bar
+        self._pages[name].pack(fill="both", expand=True,
+                               padx=20, pady=(12, 52))
+        self._nav_btns[name].configure(fg_color=_SURFACE, text_color=_TEXT)
+
+    # ── Page builders ─────────────────────────────────────────────────────────
+
+    def _page_general(self, p: ctk.CTkScrollableFrame) -> None:
+        _section(p, "Recording")
+
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Hotkey", "Hold to record")
+        self._hotkey_btn = _HotkeyButton(
+            r, value=self._cfg.get("hotkey", "right ctrl"),
+            on_change=lambda v: self._set("hotkey", v),
         )
+        self._hotkey_btn.pack(side="right")
 
-        hl.addWidget(logo)
-        hl.addWidget(name)
-        hl.addStretch()
-        lay.addWidget(hdr)
+        _section(p, "Behaviour")
 
-        lay.addWidget(_sep())
-        lay.addSpacing(8)
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Auto-paste", "Paste transcription automatically")
+        var = tk.BooleanVar(value=self._cfg.get("auto_paste", True))
+        var.trace_add("write", lambda *_: self._set("auto_paste", var.get()))
+        ctk.CTkSwitch(r, text="", variable=var, onvalue=True, offvalue=False,
+                      progress_color=_ACCENT, button_color=_TEXT,
+                      width=46, height=24).pack(side="right")
 
-        # ── Nav items — padded container so pills have side margins
-        nav_wrap = QWidget()
-        nav_wrap.setStyleSheet("background: transparent; border: none;")
-        nv = QVBoxLayout(nav_wrap)
-        nv.setContentsMargins(10, 0, 10, 0)
-        nv.setSpacing(2)
+    def _page_model(self, p: ctk.CTkScrollableFrame) -> None:
+        _section(p, "Whisper Model")
 
-        for key, label in NAV_ITEMS:
-            btn = _NavBtn(label)
-            btn.clicked.connect(lambda _, k=key: self._go(k))
-            self._nav_btns[key] = btn
-            nv.addWidget(btn)
+        # Model size
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Model size",
+               "Larger = more accurate, more RAM/VRAM")
+        model_labels = [m[0] for m in _MODELS]
+        model_values = [m[1] for m in _MODELS]
+        cur_model    = self._cfg.get("model_size", "medium")
+        cur_idx      = model_values.index(cur_model) if cur_model in model_values else 3
+        var_model    = tk.StringVar(value=model_labels[cur_idx])
 
-        lay.addWidget(nav_wrap)
-        lay.addStretch()
+        def _on_model_change(label: str) -> None:
+            idx   = model_labels.index(label)
+            self._set("model_size", model_values[idx])
 
-        ver = QLabel("v1.0")
-        ver.setStyleSheet(
-            f"color:{_MUTED}; font-size:10px; "
-            f"font-family:'Segoe UI Variable Text','Segoe UI',sans-serif; "
-            f"padding:0 18px 14px; border:none;"
+        ctk.CTkComboBox(
+            r, values=model_labels, variable=var_model,
+            command=_on_model_change,
+            fg_color=_SURFACE, button_color=_ACCENT,
+            button_hover_color=_ACCENT_H,
+            border_color=_BORDER,
+            dropdown_fg_color=_SURFACE, dropdown_hover_color=_BORDER,
+            text_color=_TEXT, dropdown_text_color=_TEXT,
+            font=ctk.CTkFont("Segoe UI", 11),
+            width=210, state="readonly",
+        ).pack(side="right")
+
+        # Language
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Language", "Transcription language")
+        lang_labels = [l[0] for l in _LANGUAGES]
+        lang_values = [l[1] for l in _LANGUAGES]
+        cur_lang    = self._cfg.get("language", "en")
+        cur_li      = lang_values.index(cur_lang) if cur_lang in lang_values else 1
+        var_lang    = tk.StringVar(value=lang_labels[cur_li])
+
+        def _on_lang_change(label: str) -> None:
+            idx = lang_labels.index(label)
+            self._set("language", lang_values[idx])
+
+        ctk.CTkComboBox(
+            r, values=lang_labels, variable=var_lang,
+            command=_on_lang_change,
+            fg_color=_SURFACE, button_color=_ACCENT,
+            button_hover_color=_ACCENT_H,
+            border_color=_BORDER,
+            dropdown_fg_color=_SURFACE, dropdown_hover_color=_BORDER,
+            text_color=_TEXT, dropdown_text_color=_TEXT,
+            font=ctk.CTkFont("Segoe UI", 11),
+            width=160, state="readonly",
+        ).pack(side="right")
+
+        _section(p, "Compute")
+
+        # Device
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Device", "GPU requires NVIDIA CUDA")
+        cur_dev = self._cfg.get("device", "cuda")
+        var_dev = tk.StringVar(value=cur_dev.upper())
+
+        def _on_device(v: str) -> None:
+            d = v.lower()
+            self._set("device", d)
+            self._set("compute_type", "float16" if d == "cuda" else "int8")
+
+        ctk.CTkSegmentedButton(
+            r, values=["CUDA", "CPU"],
+            variable=var_dev,
+            command=_on_device,
+            fg_color=_SURFACE,
+            selected_color=_ACCENT,
+            selected_hover_color=_ACCENT_H,
+            unselected_color=_SURFACE,
+            unselected_hover_color=_BORDER,
+            text_color=_TEXT,
+            font=ctk.CTkFont("Segoe UI", 11),
+            width=120, height=30,
+        ).pack(side="right")
+
+        # Beam size
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Beam size", "1 = fastest · 5 = most accurate")
+        beam_val = tk.IntVar(value=self._cfg.get("beam_size", 3))
+        lbl_beam = ctk.CTkLabel(r, text=str(beam_val.get()),
+                                font=ctk.CTkFont("Segoe UI", 11),
+                                text_color=_TEXT, width=20)
+        lbl_beam.pack(side="right", padx=(0, 8))
+
+        def _on_beam(v) -> None:
+            iv = int(round(float(v)))
+            beam_val.set(iv)
+            lbl_beam.configure(text=str(iv))
+            self._set("beam_size", iv)
+
+        ctk.CTkSlider(
+            r, from_=1, to=5,
+            variable=beam_val,
+            command=_on_beam,
+            number_of_steps=4,
+            progress_color=_ACCENT,
+            button_color=_ACCENT,
+            button_hover_color=_ACCENT_H,
+            fg_color=_BORDER,
+            width=120, height=16,
+        ).pack(side="right", padx=(0, 4))
+
+    def _page_audio(self, p: ctk.CTkScrollableFrame) -> None:
+        import sounddevice as sd
+
+        _section(p, "Microphone")
+
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Input device")
+
+        # Build device list
+        devices = sd.query_devices()
+        input_devs = [(i, d["name"]) for i, d in enumerate(devices)
+                      if d["max_input_channels"] > 0]
+        dev_names = ["System default"] + [d[1] for d in input_devs]
+        dev_ids   = [None]             + [d[0] for d in input_devs]
+
+        cur_idx_dev = self._cfg.get("device_index", None)
+        cur_dev_sel = 0
+        if cur_idx_dev is not None and cur_idx_dev in dev_ids:
+            cur_dev_sel = dev_ids.index(cur_idx_dev)
+        var_dev = tk.StringVar(value=dev_names[cur_dev_sel])
+
+        def _on_dev(label: str) -> None:
+            idx = dev_names.index(label)
+            self._set("device_index", dev_ids[idx])
+
+        ctk.CTkComboBox(
+            r, values=dev_names, variable=var_dev,
+            command=_on_dev,
+            fg_color=_SURFACE, button_color=_ACCENT,
+            button_hover_color=_ACCENT_H,
+            border_color=_BORDER,
+            dropdown_fg_color=_SURFACE, dropdown_hover_color=_BORDER,
+            text_color=_TEXT, dropdown_text_color=_TEXT,
+            font=ctk.CTkFont("Segoe UI", 11),
+            width=200, state="readonly",
+        ).pack(side="right")
+
+        _section(p, "Filters")
+
+        c = _card(p)
+        r = _row(c)
+        _label(r, "VAD filter",
+               "Silero voice-activity detection (needs onnxruntime)")
+        var_vad = tk.BooleanVar(value=self._cfg.get("vad_filter", True))
+        var_vad.trace_add("write",
+                          lambda *_: self._set("vad_filter", var_vad.get()))
+        ctk.CTkSwitch(r, text="", variable=var_vad,
+                      onvalue=True, offvalue=False,
+                      progress_color=_ACCENT, button_color=_TEXT,
+                      width=46, height=24).pack(side="right")
+
+    def _page_overlay(self, p: ctk.CTkScrollableFrame) -> None:
+        _section(p, "Position")
+
+        c = _card(p)
+        inner = ctk.CTkFrame(c, fg_color="transparent")
+        inner.pack(padx=14, pady=10)
+        _label(inner, "Screen position", "Where the pill appears")
+        self._pos_picker = _PositionPicker(
+            inner,
+            value=self._cfg.get("overlay_position", "bottom-center"),
+            on_change=lambda v: self._set("overlay_position", v),
         )
-        lay.addWidget(ver)
+        self._pos_picker.pack(pady=(8, 0))
 
-        return sb
+        _section(p, "Appearance")
 
-    # ── Content area ───────────────────────────────────────────────────
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Opacity", "Pill transparency")
+        cur_op  = int(self._cfg.get("overlay_opacity", 0.9) * 100)
+        lbl_op  = ctk.CTkLabel(r, text=f"{cur_op}%",
+                               font=ctk.CTkFont("Segoe UI", 11),
+                               text_color=_TEXT, width=36)
+        lbl_op.pack(side="right", padx=(0, 8))
 
-    def _build_content(self) -> QWidget:
-        wrap = QWidget()
-        wrap.setStyleSheet(f"background:{_BG};")
-        vl = QVBoxLayout(wrap)
-        vl.setContentsMargins(0, 0, 0, 0)
-        vl.setSpacing(0)
+        def _on_opacity(v) -> None:
+            pct = int(round(float(v)))
+            lbl_op.configure(text=f"{pct}%")
+            self._set("overlay_opacity", pct / 100.0)
 
-        self._stack = _FadeStack()
-        self._stack.setStyleSheet(f"background:{_BG};")
-        self._pages: dict[str, int] = {}
-        self._pages["general"] = self._stack.addWidget(self._page_general())
-        self._pages["model"]   = self._stack.addWidget(self._page_model())
-        self._pages["audio"]   = self._stack.addWidget(self._page_audio())
-        self._pages["overlay"] = self._stack.addWidget(self._page_overlay())
-        self._pages["hotkeys"] = self._stack.addWidget(self._page_hotkeys())
+        ctk.CTkSlider(
+            r, from_=30, to=100,
+            command=_on_opacity,
+            progress_color=_ACCENT,
+            button_color=_ACCENT,
+            button_hover_color=_ACCENT_H,
+            fg_color=_BORDER,
+            width=140, height=16,
+        ).set(cur_op)
 
-        vl.addWidget(self._stack, 1)
-        vl.addWidget(self._build_footer())
-        return wrap
+        # Inline slider pack after .set()
+        for child in r.winfo_children():
+            if isinstance(child, ctk.CTkSlider):
+                child.pack(side="right", padx=(0, 4))
+                break
 
-    # ── Footer bar ─────────────────────────────────────────────────────
+    def _page_hotkeys(self, p: ctk.CTkScrollableFrame) -> None:
+        _section(p, "Additional hotkeys")
 
-    def _build_footer(self) -> QWidget:
-        bar = QWidget()
-        bar.setFixedHeight(58)
-        bar.setStyleSheet(f"""
-            QWidget {{
-                background: {_SIDEBAR};
-                border-top: 1px solid {_SEP};
-            }}
-        """)
-        hl = QHBoxLayout(bar)
-        hl.setContentsMargins(24, 0, 24, 0)
-        hl.setSpacing(10)
-
-        cancel = QPushButton("Cancel")
-        cancel.setFixedHeight(32)
-        cancel.setCursor(QCursor(Qt.PointingHandCursor))
-        cancel.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent; color: {_TEXT_DIM};
-                border: 1px solid {_BORDER}; border-radius: 7px;
-                padding: 0 20px;
-                font-size: 13px;
-                font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
-            }}
-            QPushButton:hover {{
-                border-color: {_BORDER_I};
-                color: {_TEXT};
-            }}
-        """)
-        cancel.clicked.connect(self.close)
-
-        save = QPushButton("Save changes")
-        save.setFixedHeight(32)
-        save.setCursor(QCursor(Qt.PointingHandCursor))
-        save.setStyleSheet(f"""
-            QPushButton {{
-                background: {_GREEN}; color: white;
-                border: none; border-radius: 7px;
-                padding: 0 20px;
-                font-size: 13px; font-weight: 600;
-                font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
-            }}
-            QPushButton:hover {{ background: {_GREEN_H}; }}
-        """)
-        save.clicked.connect(self._save)
-
-        hl.addStretch()
-        hl.addWidget(cancel)
-        hl.addWidget(save)
-        return bar
-
-    # ── Nav switch ─────────────────────────────────────────────────────
-
-    def _go(self, key: str):
-        for k, btn in self._nav_btns.items():
-            btn.setActive(k == key)
-        self._stack.switchTo(self._pages[key])
-
-    # ── Page factory ───────────────────────────────────────────────────
-
-    def _page(self, title: str, desc: str, *groups) -> QWidget:
-        container = QWidget()
-        container.setStyleSheet(f"background:{_BG};")
-        lay = QVBoxLayout(container)
-        lay.setContentsMargins(28, 28, 28, 28)
-        lay.setSpacing(16)
-        lay.addWidget(_SectionHeader(title, desc))
-        for g in groups:
-            lay.addWidget(g)
-        lay.addStretch()
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet(f"background:{_BG}; border:none;")
-        scroll.setWidget(container)
-        return scroll
-
-    # ── Pages ──────────────────────────────────────────────────────────
-
-    def _page_general(self) -> QWidget:
-        self._hotkey_btn = HotkeyButton()
-        self._auto_paste = ToggleSwitch()
-        return self._page(
-            "General", "Recording shortcut and paste behavior.",
-            _Group(
-                _Row("Hotkey", self._hotkey_btn),
-                _Row("Auto-paste", self._auto_paste, stretch=False),
-            ),
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Toggle model",
+               "Load / unload Whisper from VRAM")
+        self._model_hk_btn = _HotkeyButton(
+            r,
+            value=self._cfg.get("model_hotkey", ""),
+            on_change=lambda v: self._set("model_hotkey", v),
         )
+        self._model_hk_btn.pack(side="right")
 
-    def _page_model(self) -> QWidget:
-        self._model_combo = QComboBox()
-        for v, l in MODELS:
-            self._model_combo.addItem(l, v)
-
-        self._lang_combo = QComboBox()
-        for v, l in LANGUAGES:
-            self._lang_combo.addItem(l, v)
-
-        # Device pill toggle
-        self._device_btns: dict[str, QPushButton] = {}
-        pill_w = QWidget()
-        pill_w.setStyleSheet("background:transparent; border:none;")
-        pl = QHBoxLayout(pill_w)
-        pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(6)
-        for dev in ("cuda", "cpu"):
-            b = QPushButton(dev.upper())
-            b.setFixedHeight(30)
-            b.setCursor(QCursor(Qt.PointingHandCursor))
-            b.clicked.connect(lambda _, d=dev: self._pick_device(d))
-            self._device_btns[dev] = b
-            pl.addWidget(b)
-        pl.addStretch()
-        self._selected_device = "cuda"
-        self._refresh_device_styles()
-
-        # Beam slider
-        beam_w = QWidget()
-        beam_w.setStyleSheet("background:transparent; border:none;")
-        bl = QHBoxLayout(beam_w)
-        bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(12)
-        self._beam_slider = QSlider(Qt.Horizontal)
-        self._beam_slider.setRange(1, 5)
-        self._beam_label  = QLabel("3")
-        self._beam_label.setFixedWidth(14)
-        self._beam_label.setAlignment(Qt.AlignCenter)
-        self._beam_label.setStyleSheet(f"color:{_TEXT}; font-size:13px;")
-        self._beam_slider.valueChanged.connect(lambda v: self._beam_label.setText(str(v)))
-        bl.addWidget(self._beam_slider, 1)
-        bl.addWidget(self._beam_label)
-
-        return self._page(
-            "Model", "Whisper model, language, and inference settings.",
-            _Group(
-                _Row("Model", self._model_combo),
-                _Row("Language", self._lang_combo),
-            ),
-            _Group(
-                _Row("Device", pill_w, stretch=False),
-                _Row("Beam size", beam_w),
-            ),
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Enable / Disable",
+               "Pause Mumblr without quitting")
+        self._enable_hk_btn = _HotkeyButton(
+            r,
+            value=self._cfg.get("enable_hotkey", ""),
+            on_change=lambda v: self._set("enable_hotkey", v),
         )
+        self._enable_hk_btn.pack(side="right")
 
-    def _page_audio(self) -> QWidget:
-        self._input_combo = QComboBox()
-        self._input_combo.addItem("System Default", None)
-        try:
-            for i, d in enumerate(sd.query_devices()):
-                if d["max_input_channels"] > 0:
-                    self._input_combo.addItem(f"[{i}]  {d['name']}", i)
-        except Exception:
-            pass
-        self._vad_toggle = ToggleSwitch()
-        return self._page(
-            "Audio", "Microphone selection and voice activity detection.",
-            _Group(
-                _Row("Input device", self._input_combo),
-                _Row("VAD filter", self._vad_toggle, stretch=False),
-            ),
-        )
+        _section(p, "Clear")
 
-    def _page_overlay(self) -> QWidget:
-        self._pos_picker = PositionPicker()
+        c = _card(p)
+        r = _row(c)
+        _label(r, "Clear hotkey", "Remove a configured hotkey")
+        ctk.CTkButton(
+            r, text="Clear model hotkey",
+            fg_color=_SURFACE, hover_color=_DANGER,
+            text_color=_MUTED, border_color=_BORDER, border_width=1,
+            corner_radius=6, font=ctk.CTkFont("Segoe UI", 11),
+            width=160, height=30,
+            command=lambda: (self._set("model_hotkey", ""),
+                             self._model_hk_btn.set("")),
+        ).pack(side="right", padx=(0, 4))
 
-        opa_w = QWidget()
-        opa_w.setStyleSheet("background:transparent; border:none;")
-        ol = QHBoxLayout(opa_w)
-        ol.setContentsMargins(0, 0, 0, 0)
-        ol.setSpacing(12)
-        self._opa_slider = QSlider(Qt.Horizontal)
-        self._opa_slider.setRange(30, 100)
-        self._opa_label  = QLabel("90%")
-        self._opa_label.setFixedWidth(34)
-        self._opa_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._opa_label.setStyleSheet(f"color:{_TEXT}; font-size:13px;")
-        self._opa_slider.valueChanged.connect(lambda v: self._opa_label.setText(f"{v}%"))
-        ol.addWidget(self._opa_slider, 1)
-        ol.addWidget(self._opa_label)
+    # ── Internals ─────────────────────────────────────────────────────────────
 
-        return self._page(
-            "Overlay", "Position and opacity of the recording overlay.",
-            _Group(
-                _Row("Position", self._pos_picker, stretch=False),
-                _Row("Opacity", opa_w),
-            ),
-        )
+    def _set(self, key: str, value) -> None:
+        self._cfg[key] = value
 
-    def _page_hotkeys(self) -> QWidget:
-        self._model_hk  = HotkeyButton()
-        self._enable_hk = HotkeyButton()
-        return self._page(
-            "Hotkeys", "Additional global keyboard shortcuts.",
-            _Group(
-                _Row("Toggle model", self._model_hk),
-                _Row("Enable / Disable", self._enable_hk),
-            ),
-        )
+    def _save(self) -> None:
+        if self._on_save:
+            self._on_save(dict(self._cfg))
+        self._close()
 
-    # ── Device pills ───────────────────────────────────────────────────
-
-    def _pick_device(self, dev: str):
-        self._selected_device = dev
-        self._refresh_device_styles()
-
-    def _refresh_device_styles(self):
-        for dev, btn in self._device_btns.items():
-            if dev == self._selected_device:
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background: {_ACCENT}; color: white;
-                        border: none; border-radius: 7px;
-                        font-size: 12px; font-weight: 600;
-                        font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
-                        padding: 0 18px; min-width: 54px;
-                    }}
-                    QPushButton:hover {{ background: {_ACCENT_H}; }}
-                """)
-            else:
-                btn.setStyleSheet(f"""
-                    QPushButton {{
-                        background: {_PILL_OFF}; color: {_MUTED};
-                        border: 1px solid {_BORDER}; border-radius: 7px;
-                        font-size: 12px;
-                        font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif;
-                        padding: 0 18px; min-width: 54px;
-                    }}
-                    QPushButton:hover {{ color: {_TEXT_DIM}; border-color: {_BORDER_I}; }}
-                """)
-
-    # ── Load / Save ────────────────────────────────────────────────────
-
-    def _load_values(self):
-        c = self._config
-        self._hotkey_btn.set_hotkey(c.get("hotkey", "right ctrl"))
-        self._auto_paste.setChecked(c.get("auto_paste", True))
-
-        model = c.get("model_size", "medium")
-        for i in range(self._model_combo.count()):
-            if self._model_combo.itemData(i) == model:
-                self._model_combo.setCurrentIndex(i); break
-
-        lang = c.get("language", "en")
-        for i in range(self._lang_combo.count()):
-            if self._lang_combo.itemData(i) == lang:
-                self._lang_combo.setCurrentIndex(i); break
-
-        self._selected_device = c.get("device", "cuda")
-        self._refresh_device_styles()
-        self._beam_slider.setValue(c.get("beam_size", 3))
-
-        dev_idx = c.get("device_index", None)
-        if dev_idx is not None:
-            for i in range(self._input_combo.count()):
-                if self._input_combo.itemData(i) == dev_idx:
-                    self._input_combo.setCurrentIndex(i); break
-
-        self._vad_toggle.setChecked(c.get("vad_filter", True))
-        self._pos_picker.setPosition(c.get("overlay_position", "bottom-center"))
-        self._opa_slider.setValue(int(c.get("overlay_opacity", 0.9) * 100))
-        self._model_hk.set_hotkey(c.get("model_hotkey", ""))
-        self._enable_hk.set_hotkey(c.get("enable_hotkey", ""))
-
-    def _save(self):
-        new = {
-            "hotkey":           self._hotkey_btn.hotkey(),
-            "model_size":       self._model_combo.currentData(),
-            "language":         self._lang_combo.currentData(),
-            "device":           self._selected_device,
-            "compute_type":     "float16" if self._selected_device == "cuda" else "int8",
-            "vad_filter":       self._vad_toggle.isChecked(),
-            "beam_size":        self._beam_slider.value(),
-            "auto_paste":       self._auto_paste.isChecked(),
-            "overlay_position": self._pos_picker.position(),
-            "overlay_opacity":  self._opa_slider.value() / 100.0,
-            "device_index":     self._input_combo.currentData(),
-            "model_hotkey":     self._model_hk.hotkey(),
-            "enable_hotkey":    self._enable_hk.hotkey(),
-        }
-        self.config_saved.emit(new)
-        self.close()
-
-    def closeEvent(self, event):
-        for btn in (self._hotkey_btn, self._model_hk, self._enable_hk):
-            if btn._hook:
-                try: keyboard.unhook(btn._hook)
-                except Exception: pass
-                btn._hook = None
-        super().closeEvent(event)
+    def _close(self) -> None:
+        # Unhook any active hotkey listeners
+        for attr in ("_hotkey_btn", "_model_hk_btn", "_enable_hk_btn"):
+            btn = getattr(self, attr, None)
+            if btn and hasattr(btn, "_stop_listen"):
+                try:
+                    btn._stop_listen()
+                except Exception:
+                    pass
+        if self._win and self._win.winfo_exists():
+            self._win.destroy()
+        self._win = None

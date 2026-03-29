@@ -6,9 +6,10 @@ pyperclip
 pyautogui
 pystray
 pillow
-PySide6
+customtkinter
 
 # GPU support (98 MB) -- only cublas64_12.dll is used at runtime.
 # nvidia-cudnn-cu12 is NOT needed (ctranslate2 bundles its own).
-# Run `python scripts/strip_venv.py` after install to remove ~2 GB of unused files.
+# Run `python scripts/strip_venv.py` after install to remove unused files.
+# Run `python scripts/strip_venv.py --installer` before packaging to also remove dev tools.
 nvidia-cublas-cu12
