@@ -157,4 +157,4 @@ config.json
 .claude/
 
 *.bat
-/installer 
+/installer/output/

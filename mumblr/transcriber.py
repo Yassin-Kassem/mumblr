@@ -43,6 +43,12 @@ _register_nvidia_dll_dirs()
 
 SAMPLE_RATE = 16000
 
+_CUDA_DLL_KEYWORDS = ("cublas", "cudnn", "cuda", "dll is not found", "cannot be loaded")
+
+def _is_cuda_dll_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(kw in msg for kw in _CUDA_DLL_KEYWORDS)
+
 # Whisper commonly hallucinates these phrases on near-silence or background noise.
 _HALLUCINATIONS: frozenset[str] = frozenset({
     "thank you", "thank you.", "thanks", "thanks.", "thanks!",
@@ -121,10 +127,30 @@ class Transcriber:
                 compute_type=self.compute_type,
             )
         except Exception as exc:
-            print(f"[Transcriber] Model load failed: {exc}")
-            with self._lock:
-                self.is_loading = False
-            return
+            # cuBLAS / cuDNN DLLs missing even though a GPU was detected —
+            # fall back to CPU if we haven't already.
+            if self.device != "cpu" and _is_cuda_dll_error(exc):
+                print(f"[Transcriber] CUDA DLL error on load, retrying on CPU/int8: {exc}")
+                self.device = "cpu"
+                self.compute_type = "int8"
+                self._requested_device = "cpu"
+                self._requested_compute = "int8"
+                try:
+                    model = WhisperModel(
+                        self.model_size,
+                        device=self.device,
+                        compute_type=self.compute_type,
+                    )
+                except Exception as exc2:
+                    print(f"[Transcriber] Model load failed (CPU fallback): {exc2}")
+                    with self._lock:
+                        self.is_loading = False
+                    return
+            else:
+                print(f"[Transcriber] Model load failed: {exc}")
+                with self._lock:
+                    self.is_loading = False
+                return
 
         with self._lock:
             self._model = model
@@ -195,6 +221,19 @@ class Transcriber:
 
         except Exception as exc:
             print(f"[Transcriber] Transcription error: {exc}")
+            # cuBLAS / cuDNN DLLs missing during inference — reload on CPU and retry once.
+            if _is_cuda_dll_error(exc) and self.device != "cpu":
+                print("[Transcriber] CUDA DLL error during transcription — reloading on CPU/int8 and retrying")
+                # Update both the live and requested device so load() stays on CPU
+                self.device = "cpu"
+                self.compute_type = "int8"
+                self._requested_device = "cpu"
+                self._requested_compute = "int8"
+                with self._lock:
+                    self._model = None
+                    self.is_loaded = False
+                self.load()
+                return self.transcribe(audio_np)
             return ""
 
         # ── Hallucination filter ──────────────────────────────────────────
